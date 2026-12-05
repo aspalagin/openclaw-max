@@ -6,7 +6,7 @@
 
 Плагин нужен тем, кто пользуется OpenClaw и хочет, чтобы ассистент был доступен в MAX. Понадобятся токен бота MAX (ботов создают организации на [business.max.ru](https://business.max.ru/self)) и собственный gateway OpenClaw.
 
-Версия 0.10.0. Изменения: [CHANGELOG.md](https://github.com/aspalagin/openclaw-max/blob/main/CHANGELOG.md).
+Версия 0.10.1. Изменения: [CHANGELOG.md](https://github.com/aspalagin/openclaw-max/blob/main/CHANGELOG.md).
 
 ## Содержание
 
@@ -96,7 +96,7 @@
 ## Требования и совместимость
 
 - OpenClaw ≥ 2026.9.6 (`peerDependencies.openclaw`, `openclaw.compat.minGatewayVersion`). Более ранние версии не работают — это проверено на 2026.9.3–2026.9.5 проверкой типов и набором тестов. В 2026.9.5 нет `createLivePreviewLifecycle` в `openclaw/plugin-sdk/channel-outbound`, поэтому модуль плагина не загружается (на этой функции построен статус хода); в 2026.9.3 и 2026.9.4 вдобавок нет проверки отправителя при ответе на вопросы агента кнопками (`authorize` в `resolveOption`), защищённого хука индикатора набора для heartbeat и формата пояснения к плану. Чтобы пользоваться плагином, обновите OpenClaw.
-- CI проверяет закреплённый SDK, OpenClaw 2026.11.1, 2026.11.3 и `latest`; `beta` остаётся необязательной ранней проверкой.
+- CI проверяет закреплённый SDK, OpenClaw 2026.11.1, 2026.11.3, 2026.12.3 и `latest`; `beta` остаётся необязательной ранней проверкой.
 - Node.js ≥ 22.
 - MAX Bot API в том виде, в каком его описывают схема 0.0.34 и [dev.max.ru/docs-api](https://dev.max.ru/docs-api).
 - Для режима webhook: публичный HTTPS-адрес на порту 443 с доверенным сертификатом, который ведёт на HTTP-сервер gateway.

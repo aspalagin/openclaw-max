@@ -137,7 +137,7 @@ async function resolveMenuModelContext(params: {
     const entry = await load(sessionKey);
     const defaults = core.modelConfig.resolveDefaultModelForAgent({ cfg, agentId });
     // An automatic fallback override is temporary: menus follow the default.
-    const overrideParams = { sessionEntry: entry, sessionKey, defaultProvider: defaults.provider };
+    const overrideParams = { sessionEntry: entry, sessionKey, defaultProvider: defaults?.provider };
     const override =
       entry?.modelOverrideSource === 'auto'
         ? null
@@ -150,8 +150,9 @@ async function resolveMenuModelContext(params: {
               ...overrideParams,
               loadSessionEntry: loadSync,
             });
-    const provider = override?.provider ?? defaults.provider;
-    const model = override?.model ?? defaults.model;
+    const provider = override?.provider ?? defaults?.provider;
+    const model = override?.model ?? defaults?.model;
+    if (!provider || !model) return { entry, provider, model };
     let agentRuntime: string | undefined;
     try {
       agentRuntime = resolveEffectiveAgentRuntime({
