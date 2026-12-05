@@ -57,6 +57,8 @@ jobs:
             zod: locked
           - openclaw: 2026.11.3
             zod: locked
+          - openclaw: 2026.12.3
+            zod: locked
           - openclaw: beta
             zod: locked
     steps:
