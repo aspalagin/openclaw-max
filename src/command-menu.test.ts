@@ -31,7 +31,7 @@ function makeRuntime(sessionEntry: Record<string, unknown> | undefined = undefin
   const core = {
     agent: { session: { getSessionEntry, getSessionEntryAsync } },
     modelConfig: {
-      resolveDefaultModelForAgent: vi.fn(() => ({
+      resolveDefaultModelForAgent: vi.fn((): { provider: string; model: string } | undefined => ({
         provider: 'anthropic',
         model: 'claude-opus-5-5',
       })),
@@ -171,6 +171,16 @@ describe('command argument menus', () => {
       agentId: 'main',
       sessionKey: 'agent:main:max:direct:1001',
     });
+  });
+
+  it('keeps the session level when the SDK returns no default model', async () => {
+    runtime = makeRuntime({ thinkingLevel: 'high' });
+    runtime.core.modelConfig.resolveDefaultModelForAgent.mockReturnValue(undefined);
+    setMaxRuntime(runtime.core as never);
+
+    await dispatchUpdate(typed('/think'), makeOpts() as never);
+
+    expect(lastMenu().text).toContain('Current thinking level: high.');
   });
 
   it('marks the session level and names it in the title', async () => {
