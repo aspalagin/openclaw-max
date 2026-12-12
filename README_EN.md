@@ -49,12 +49,12 @@ Version 0.12.0. Changes: [CHANGELOG.md](https://github.com/aspalagin/openclaw-ma
 | Location | Coordinates and a map link | `sendAttachment` with `type="location"` |
 | Share card | Title, description and link | `maxShareUrl` |
 | Channel post comments | New comments follow group access and mention rules; each post has its own conversation | Text replies under the same post, not new channel posts |
-| Forwarded message | Text and attachments with the original author; the sender's own comment comes first | — |
+| Forwarded message | Text and attachments with the original author; the sender's own comment comes first | `maxForward` |
 | Reply | Quote of the replied-to message (up to 1000 characters) and its author | Yes, as a MAX reply (`replyTo`) |
 | Inline keyboard | Button presses: callbacks, approvals, command menus | 7 button types (callback, link, message, clipboard, open_app, request_contact, request_geo_location); OpenClaw `presentation` blocks rendered as text and keyboards |
 | Edited message | Processed again as a new message | `edit` action; draft streaming edits one message |
 | Deleted message | Optional owner notification | `delete` action |
-| Pin | — | `pin` / `unpin` in groups and channels; `delivery.pin` |
+| Pin | `list-pins` | `pin` / `unpin` in groups and channels; `delivery.pin` |
 | Bot start (deep link) | Delivered to the agent as `/start` or `/start <payload>`; like messages, skipped when older than `maxEventAgeMinutes` | — |
 | Typing indicator, read receipt | — | `typing_on`, upload indicators for known chats; `mark_seen` on incoming messages (`markSeen`) |
 
@@ -228,7 +228,7 @@ All options live under `channels.max`; the same keys (except `accounts` and `com
 | `responsePrefix` | string | — | Prefix of agent replies, applied by OpenClaw core (`"auto"` — agent name) |
 | `historyLimit` | integer ≥ 0 | core default | Read by OpenClaw core: recent turns of a group session the embedded agent runtime keeps in the prompt (native CLI runtimes keep their own history) |
 | `dmHistoryLimit`, `dms.<userId>.historyLimit` | integer ≥ 0 | no limit | Read by OpenClaw core: the same for private dialogs with a per-channel session (`session.dmScope`), per user first |
-| `actions` | object `{ <action>: boolean }` | all on | `false` turns a `message` tool action off (`read`, `send`, `edit`, `delete`, `sticker`, `sendAttachment`, `pin`, `unpin`): hidden from the tool and refused. `pin: false` also forbids pinning through `pin=true` / `delivery.pin`: on `send`, in core delivery and in agent replies. `sticker: false` also forbids a sticker through `send` with `stickerId`. `sendAttachment: false` turns off only the separate action: attachments, location and contact in `send` are part of `send`, as in core channels |
+| `actions` | object `{ <action>: boolean }` | except administration | `false` turns a `message` tool action off (`read`, `send`, `edit`, `delete`, `sticker`, `sendAttachment`, `pin`, `unpin`): hidden from the tool and refused. `pin: false` also forbids pinning through `pin=true` / `delivery.pin`: on `send`, in core delivery and in agent replies. `sticker: false` also forbids a sticker through `send` with `stickerId`. `sendAttachment: false` turns off only the separate action: attachments, location and contact in `send` are part of `send`, as in core channels |
 | `apiBaseUrl` | string | `https://platform-api2.max.ru` | Bot API base URL; `https` only, `http` just for loopback |
 | `httpProxy` | string or SecretRef | — | HTTP(S) proxy for all MAX traffic; `""` in an account turns an inherited proxy off |
 | `logMessagePreview` | boolean | `false` | Add a 50-character text preview to debug logs |
@@ -276,14 +276,14 @@ A named account that inherits an `open` policy logs a warning at start with the 
 
 ## `message` tool actions and their scope
 
-Actions: `read`, `send`, `sendAttachment`, `sticker`, `edit`, `delete`, `pin`, `unpin`.
+Basic actions: `read`, `send`, `sendAttachment`, `sticker`, `edit`, `delete`, `pin`, `unpin`.
 
 Targets: `user:<id>` for a private dialog, a numeric chat id for a group or channel (for example `-70000000000001`). `@username` and max.ru links are not supported by the MAX Bot API and are rejected with a clear error. A bare positive number that MAX answers with `dialog.not.found` is retried once as a user id.
 
 ```
 message(action="send", target="user:12345678", message="Hello")
 message(action="send", target="CHAT_ID", message="Choose:",
-        buttons=[[{"text":"Yes","type":"callback","payload":"yes"},
+        maxButtons=[[{"text":"Yes","type":"callback","payload":"yes"},
                   {"text":"More","type":"message"}]])
 message(action="sendAttachment", target="CHAT_ID", path="report.pdf", caption="Report")
 message(action="sendAttachment", target="CHAT_ID", buffer="data:text/plain;base64,SGVsbG8=", filename="hello.txt")
@@ -311,13 +311,42 @@ An `edit` without attachments or buttons changes the text only. `maxButtons: []`
 
 **Channel comments.** Set `target` to the channel ID and `threadId` to the post mid. With multiple MAX accounts, pass `threadId` explicitly rather than inferring the bot from the channel ID. `read` lists comments; with `messageId` it gets one. `send` writes text under the post; `edit` and `delete` require the comment mid in `messageId`. MAX does not accept attachments in comments. To read, the bot needs the `read_all_messages` admin right; to reply it also needs `write` and comments enabled on the channel. Changes to the bot’s admin rights are recorded in the gateway log (webhook only).
 
-**Scope (`actionScope`).** In a turn started by someone other than the owner, actions work only in the current chat and in chats the inbound policy admits (dialogs with senders in `allowFrom` or paired, groups in `groups` and, when a group has a sender list, only if the requester is on it). Only calls OpenClaw marks as the owner's (`senderIsOwner: true`) are not limited: the owner's own turns, `openclaw message` from the CLI, an admin's chat in the Control UI. Every other call — including runs without a conversation whose owner mark is missing or false, as heartbeat, subagent, scheduled and plugin- or hook-started runs may be — is limited to the admitted chats; in a group with a sender list it is refused, as there is no requester to check. Core deliveries (agent replies, reminders, automation announcements) do not go through the `message` tool and are not affected. A `send` with `presentation` (cards, buttons), which core delivers without the plugin's action handler, is checked the same way, and `actions.send: false` applies to it too. The current chat counts only for the account the turn came through: an action in it through another MAX account (`accountId`) is checked against that account's policy. A refused action is a tool error raised before anything changes in MAX; if the plugin cannot determine the chat of a message, it refuses. Outside the chat of the current turn, `edit` and `delete` work only on messages the bot sent itself (the author comes from the same lookup as the chat); in the current chat and for the owner they work as before. A `send`, `sendAttachment` or `sticker` with `replyTo` (and a `send` with `presentation`) may reply only to a message of the chat it goes to (checked with one lookup, made only when `replyTo` is set); a reply to a message of another chat, or one whose chat cannot be determined, is refused.
+**Regular write scope (`actionScope`).** In a turn started by someone other than the owner, actions work only in the current chat and in chats the inbound policy admits (dialogs with senders in `allowFrom` or paired, groups in `groups` and, when a group has a sender list, only if the requester is on it). Only calls OpenClaw marks as the owner's (`senderIsOwner: true`) are not limited: the owner's own turns, `openclaw message` from the CLI, an admin's chat in the Control UI. Every other call — including runs without a conversation whose owner mark is missing or false, as heartbeat, subagent, scheduled and plugin- or hook-started runs may be — is limited to the admitted chats; in a group with a sender list it is refused, as there is no requester to check. Core deliveries (agent replies, reminders, automation announcements) do not go through the `message` tool and are not affected. A `send` with `presentation` (cards, buttons), which core delivers without the plugin's action handler, is checked the same way, and `actions.send: false` applies to it too. The current chat counts only for the account the turn came through: an action in it through another MAX account (`accountId`) is checked against that account's policy. A refused action is a tool error raised before anything changes in MAX; if the plugin cannot determine the chat of a message, it refuses. Outside the chat of the current turn, `edit` and `delete` work only on messages the bot sent itself (the author comes from the same lookup as the chat); in the current chat and for the owner they work as before. A `send`, `sendAttachment` or `sticker` with `replyTo` (and a `send` with `presentation`) may reply only to a message of the chat it goes to (checked with one lookup, made only when `replyTo` is set); a reply to a message of another chat, or one whose chat cannot be determined, is refused.
 
 - `admitted` (default) — as above.
 - `current` — non-owner turns act only in their own chat.
 - `off` — no check by the plugin (0.7 behaviour).
 
 This stops a prompt injection in one chat from editing, deleting or posting in another.
+
+### Reading and forwarding
+
+In the current chat, `read` without `threadId` returns history or one message. Under a post it only reads comments. Reading group or channel history requires bot admin rights. Use a chat ID, not `user:…`. The default limit is 20 (1–100). `after` and `before` are Unix milliseconds; pass `nextBefore` as `before` for the next page. Channel posts include `stat.views` and a public `url` when MAX returns them.
+
+```
+message(action="read", target="-42", limit=20)
+message(action="read", target="-42", messageId="mid.example")
+message(action="list-pins", target="-42")
+message(action="permissions", target="-42")
+message(action="read", target="-42", maxView="chat")
+message(action="read", target="-42", maxView="members", limit=20)
+message(action="read", target="-42", maxView="admins")
+message(action="sendAttachment", target="-43", maxForward={"fromChatId":"-42","messageId":"mid.example"})
+```
+
+`permissions` reports the bot’s own rights. Member and admin lists are owner-only. For members, pass `nextPageToken` as `pageToken`, or filter by `userId` / `maxUserIds` (up to 100 IDs as strings). Results include IDs, roles and permissions, not profiles. `chat`, `members` and `admins` also respect `channel-info`, `member-info` and `role-info` gates respectively.
+
+A conversation can only read and forward **from its own chat and account**, even with `actionScope: "off"`. The source-selection exception is an owner acting directly outside a conversation when the host confirms that mode. Only the owner can forward across chats. Do not mix `maxForward` with text or files. MAX drops buttons when forwarding. `actions.read: false` disables all read views and forwarding. Forwarding also requires `send`, `sendAttachment` and `forward`.
+
+### Administration (off by default)
+
+Set `actions.admin: true` **per bot** under `channels.max` or `channels.max.accounts.<id>`; this opt-in is not inherited. Both steps require trusted owner status from OpenClaw. MAX enforces the bot’s own permissions. First call without `maxConfirm` to preview (`applied: false`). Show the exact change to the owner. Only after approval repeat the same call with the returned `maxConfirm`. This code binds the parameters to the preview; it is not proof of a human click or a single-use token. Check chat state before retrying an uncertain operation.
+
+- `channel-edit`: `target` and `maxPatch` with `title`, `description` (empty clears it), `iconToken` (existing MAX image token, **not the bot token**), optionally `notify`.
+- `addParticipant`: `target` and `userId` or `maxUserIds`. MAX restricts adding users to groups; check `failedUserIds` on partial success.
+- `removeParticipant`: `target`, `userId` and optionally `maxBlock: true` to block rejoining where supported.
+- `role-add` / `role-remove`: `channelId` instead of `target`, plus `userId`. For a grant supply `maxPermissions`, the **entire** replacement set of permissions.
+- `leaveGroup`: `target` is the chat or channel to leave.
 
 ## Media and local files
 
