@@ -13,6 +13,7 @@ import { assertMaxActionInScope, currentMaxChatForAccount } from './action-scope
 import { assertCommentFields, resolveCommentPost } from './comments.js';
 import { handleCommentAction } from './outbound/action-comments.js';
 import { handleEditAction } from './outbound/action-edit.js';
+import { MAX_MEDIA_TOOL_SCHEMA, assertMaxPresentationOptions } from './outbound/action-options.js';
 import { mediaSourceParams, readTargetParam } from './outbound/action-params.js';
 import { assertMaxActionEnabled, checkedDeliveryPin } from './outbound/action-policy.js';
 import { handleSendAction } from './outbound/action-send.js';
@@ -51,7 +52,12 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
       // delivery-pin → PUT /chats/{chatId}/pin on the sent message, only
       // while the pin action is on (it gates every pin).
       capabilities: gate('pin') ? ['presentation', 'delivery-pin'] : ['presentation'],
-      mediaSourceParams: { send: mediaSourceParams, sendAttachment: mediaSourceParams },
+      schema: [MAX_MEDIA_TOOL_SCHEMA],
+      mediaSourceParams: {
+        send: mediaSourceParams,
+        sendAttachment: mediaSourceParams,
+        edit: mediaSourceParams,
+      },
     };
   },
 
@@ -77,6 +83,7 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
       return null;
     }
     if (!payload.presentation) return null;
+    assertMaxPresentationOptions(ctx.params);
     assertMaxActionEnabled(account, 'send');
     checkedDeliveryPin(account, payload.delivery);
     await assertMaxActionInScope(ctx, account, { to, replyTo: replyToId });
@@ -115,6 +122,11 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
       throw new Error('MAX bot token not configured');
     }
     assertMaxActionEnabled(account, action);
+    if (
+      (params.maxForward != null || !['send', 'sendAttachment', 'edit'].includes(action)) &&
+      Object.keys(MAX_MEDIA_TOOL_SCHEMA.properties).some((key) => params[key] != null)
+    )
+      throw new Error('Unsupported MAX media options for this action');
 
     const target = readTargetParam(params, false);
     const postId = resolveCommentPost(ctx, account, target);
