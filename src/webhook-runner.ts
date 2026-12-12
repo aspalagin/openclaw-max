@@ -9,7 +9,11 @@ import { channelReadyPatch } from 'openclaw/plugin-sdk/gateway-runtime';
 
 import type { MaxApi, MaxUpdate } from './api.js';
 import { dispatchUpdate } from './dispatch.js';
-import type { MaxMonitorOptions, MaxStatusPatch } from './monitor-types.js';
+import {
+  MAX_PREVIOUS_WEBHOOK_TYPES,
+  type MaxMonitorOptions,
+  type MaxStatusPatch,
+} from './monitor-types.js';
 import { checkMaxPeers, readMaxWebhook } from './subscription-guard.js';
 import {
   createMaxSubscription,
@@ -33,7 +37,7 @@ export { resolveMaxWebhookSecret } from './webhook-secret.js';
 export const MAX_SUBSCRIPTION_CHECK_INTERVAL_MS = 12 * 60 * 1000;
 
 async function readVerifiedWebhook(owner: MaxSubscriptionOwner & { api: MaxApi }) {
-  const item = await readMaxWebhook(owner.api, owner.webhookUrl);
+  const item = await readMaxWebhook(owner.api, owner.webhookUrl, { allowPreviousFilter: true });
   if (item) await verifyMaxSubscriptionOwner(owner, item, true);
   return item;
 }
@@ -98,7 +102,7 @@ export async function startMaxWebhook(
   registerCommands: () => Promise<void>,
 ): Promise<void> {
   const { api, account, config, abortSignal, log, statusSink } = opts;
-  const existing = await readMaxWebhook(api, webhookUrl);
+  const existing = await readMaxWebhook(api, webhookUrl, { allowPreviousFilter: true });
   if (abortSignal.aborted) return;
   const webhookPath = resolveMaxWebhookPath(account.config.webhookPath, webhookUrl);
   const webhookSecret = await resolveMaxWebhookSecret(account, opts.state, !existing);
@@ -196,11 +200,16 @@ export async function startMaxWebhook(
     });
     // A previous plugin version may have set up this exact webhook. Resume
     // with its known secret, without claiming or overwriting its subscription.
-    const current = await readMaxWebhook(api, webhookUrl);
+    const current = await readMaxWebhook(api, webhookUrl, { allowPreviousFilter: true });
     if (existing?.time !== current?.time)
       throw new Error('MAX subscription changed during startup');
     if (abortSignal.aborted) return;
     if (current) {
+      if (current.update_types?.length === MAX_PREVIOUS_WEBHOOK_TYPES.length) {
+        log?.warn(
+          `[${account.accountId}] MAX resuming previous webhook filter; re-create the subscription to receive user_added, user_removed, dialog_muted and dialog_unmuted`,
+        );
+      }
       if (!(await verifyMaxSubscriptionOwner(subscription, current, true))) {
         log?.warn(
           `[${account.accountId}] MAX resuming existing webhook without ownership receipt; automatic removal disabled`,

@@ -9,6 +9,7 @@ import {
 } from './accounts.js';
 import { MaxApi, type MaxSubscription } from './api.js';
 import {
+  MAX_PREVIOUS_WEBHOOK_TYPES,
   MAX_WEBHOOK_UPDATE_TYPES,
   type MaxMonitorOptions,
   resolveMaxTransport,
@@ -50,6 +51,7 @@ export async function readMaxSubscriptions(api: MaxApi): Promise<MaxSubscription
 export async function readMaxWebhook(
   api: MaxApi,
   url: string,
+  { allowPreviousFilter = false } = {},
 ): Promise<MaxSubscription | undefined> {
   const expected = canonicalMaxWebhookUrl(url);
   const subscriptions = await readMaxSubscriptions(api);
@@ -59,12 +61,15 @@ export async function readMaxWebhook(
   ) {
     throw new Error('MAX conflicting webhook subscription; verify ownership before switching URLs');
   }
-  // An omitted filter can mean all events. An explicit one must match our POST.
+  // An omitted filter can mean all events. Never accept a previous filter as
+  // confirmation of a new POST; only resume the exact previous set in place.
   const types = subscriptions[0]?.update_types;
+  const matches = (expected: string[]) =>
+    types?.length === expected.length && expected.every((type) => types.includes(type));
   if (
     types != null &&
-    (types.length !== MAX_WEBHOOK_UPDATE_TYPES.length ||
-      MAX_WEBHOOK_UPDATE_TYPES.some((type) => !types.includes(type)))
+    !matches(MAX_WEBHOOK_UPDATE_TYPES) &&
+    !(allowPreviousFilter && matches(MAX_PREVIOUS_WEBHOOK_TYPES))
   ) {
     throw new Error('MAX webhook update_types mismatch; inspect GET /subscriptions');
   }

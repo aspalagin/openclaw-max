@@ -219,6 +219,46 @@
                   "$ref": "#/definitions/groupConfig"
                 }
               },
+              "eventNotifications": {
+                "type": "object",
+                "description": "Private moderation notices for this bot only. Off unless configured; never inherited by named accounts. Only explicitly selected and admitted groups/channels are eligible.",
+                "properties": {
+                  "ownerUserId": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "chatIds": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": -1
+                    }
+                  },
+                  "types": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "enum": [
+                        "user_added",
+                        "user_removed",
+                        "message_removed",
+                        "comment_edited",
+                        "comment_removed",
+                        "bot_admin_permissions_changed"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "ownerUserId",
+                  "chatIds"
+                ],
+                "additionalProperties": false
+              },
               "mentionPatterns": {
                 "type": "object",
                 "properties": {
@@ -845,6 +885,10 @@
           "label": "Groups",
           "help": "Allowed groups and per-group settings, keyed by chat id or \"*\"."
         },
+        "eventNotifications": {
+          "label": "Owner event notifications",
+          "help": "Send metadata-only notices to an admitted ownerUserId for listed negative chatIds. Optional types select events; omit types for all moderation events."
+        },
         "mentionPatterns": {
           "label": "Mention pattern scope",
           "help": "Where core mention patterns apply in MAX groups: mode allow|deny, allowIn, denyIn.",
@@ -1068,6 +1112,10 @@
         "accounts.*.groups": {
           "label": "Groups",
           "help": "Allowed groups and per-group settings, keyed by chat id or \"*\"."
+        },
+        "accounts.*.eventNotifications": {
+          "label": "Owner event notifications",
+          "help": "Send metadata-only notices to an admitted ownerUserId for listed negative chatIds. Optional types select events; omit types for all moderation events."
         },
         "accounts.*.mentionPatterns": {
           "label": "Mention pattern scope",

@@ -4,6 +4,7 @@
  * events to the chat registry.
  */
 
+import { admitMaxDmUser } from './access-policy.js';
 import type { ResolvedMaxAccount } from './accounts.js';
 import type { MaxMessage, MaxUpdate, MaxUser } from './api.js';
 import { processCallback } from './callbacks.js';
@@ -13,6 +14,7 @@ import {
   processIncomingMessage,
   recoverMaxMessageByTimestamp,
 } from './inbound.js';
+import { notifyMaxEvent } from './inbound/events.js';
 import type { MaxMonitorOptions } from './monitor-types.js';
 import { deferMaxRecoveredReceipt } from './turn-adoption.js';
 import { maxUpdateDedupeKey } from './webhook.js';
@@ -112,9 +114,12 @@ export async function dispatchUpdate(update: MaxUpdate, opts: MaxMonitorOptions)
       break;
     }
 
-    // No per-comment retraction/edit in core: do not open a second turn.
+    // Metadata only: don't open a turn or try to retract history.
+    case 'user_added':
+    case 'user_removed':
     case 'comment_edited':
     case 'comment_removed':
+      await notifyMaxEvent(update, opts);
       break;
 
     case 'message_callback': {
@@ -232,6 +237,7 @@ export async function dispatchUpdate(update: MaxUpdate, opts: MaxMonitorOptions)
       } else {
         log?.info(`${prefix}: admin=${update.is_admin ?? 'unknown'}`);
       }
+      await notifyMaxEvent(update, opts);
       break;
     }
 
@@ -240,6 +246,27 @@ export async function dispatchUpdate(update: MaxUpdate, opts: MaxMonitorOptions)
       if (opts.state && update.chat_id != null) {
         opts.state.upsertChat(update.chat_id, { removedAt: Date.now() });
       }
+      break;
+    }
+
+    case 'dialog_muted':
+    case 'dialog_unmuted': {
+      // Private preference, not a stop or a new dialog. Never notify another user.
+      const chatId = update.chat_id;
+      const peer = update.user?.user_id;
+      if (
+        !opts.state ||
+        chatId == null ||
+        !Number.isSafeInteger(chatId) ||
+        !Number.isSafeInteger(peer)
+      )
+        break;
+      const entry = opts.state.chats[String(chatId)];
+      if (entry?.type !== 'dialog' || entry.removedAt != null || entry.stopped) break;
+      const muted = update.update_type === 'dialog_muted';
+      if (muted && !Number.isSafeInteger(update.muted_until)) break;
+      if (!(await admitMaxDmUser(account, peer)).admitted) break;
+      opts.state.upsertChat(chatId, { mutedUntil: muted ? update.muted_until : undefined });
       break;
     }
 
@@ -269,10 +296,10 @@ export async function dispatchUpdate(update: MaxUpdate, opts: MaxMonitorOptions)
     }
 
     case 'message_removed': {
-      // Deliberate no-op: OpenClaw sessions have no per-message retraction.
       log?.debug?.(
-        `[${account.accountId}] Message removed in chat ${update.chat_id ?? '?'}: ${(update as { message_id?: string }).message_id ?? '?'}`,
+        `[${account.accountId}] Message removed in chat ${update.chat_id ?? '?'}: ${update.message_id ?? '?'}`,
       );
+      await notifyMaxEvent(update, opts);
       break;
     }
 

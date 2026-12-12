@@ -37,11 +37,7 @@ export interface MaxMonitorOptions {
   registerWebhookRoute?: typeof registerPluginHttpRoute;
 }
 
-/**
- * Update types this channel consumes. Shared by long polling (types filter)
- * and webhook subscriptions (update_types).
- */
-export const MAX_SUBSCRIBED_UPDATE_TYPES: MaxUpdateType[] = [
+const PREVIOUS_POLLING_TYPES: MaxUpdateType[] = [
   'message_created',
   'message_callback',
   'message_edited',
@@ -56,6 +52,21 @@ export const MAX_SUBSCRIBED_UPDATE_TYPES: MaxUpdateType[] = [
   'dialog_cleared',
   'dialog_removed',
   'chat_title_changed',
+];
+
+/** Existing 0.11 webhooks can resume read-only with their original filter. */
+export const MAX_PREVIOUS_WEBHOOK_TYPES: MaxUpdateType[] = [
+  ...PREVIOUS_POLLING_TYPES,
+  'bot_admin_permissions_changed',
+];
+
+/** Shared by long polling (types filter) and new webhook subscriptions (update_types). */
+export const MAX_SUBSCRIBED_UPDATE_TYPES: MaxUpdateType[] = [
+  ...PREVIOUS_POLLING_TYPES,
+  'user_added',
+  'user_removed',
+  'dialog_muted',
+  'dialog_unmuted',
 ];
 
 /** MAX delivers changes to the bot's admin rights via webhook only. */

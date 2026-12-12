@@ -8,6 +8,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MaxApi, MaxAttachment } from './api.js';
 import { MaxConfigSchema } from './config-schema.js';
 import { collectInboundAttachments, parseMaxVcard } from './inbound-attachments.js';
+import { collectMaxInboundContent } from './inbound/attachments.js';
+import { normalizeMaxInbound } from './inbound/normalize.js';
+import type { MaxMonitorOptions } from './monitor-types.js';
 import { setMaxRuntime } from './runtime.js';
 
 const ACCOUNT = {
@@ -44,6 +47,7 @@ function collect(
     chatId: 70,
     api: {} as MaxApi,
     account: { ...ACCOUNT, config } as never,
+    contactSenderId: 42,
     log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as never,
     mediaBudget,
   });
@@ -60,7 +64,82 @@ describe('contacts', () => {
       'END:VCARD',
     ].join('\r\n');
     const { descriptions } = await collect([{ type: 'contact', payload: { vcf_info: vcf } }]);
-    expect(descriptions).toEqual(['[Contact: Иван Петров; phone: +7 900 000-00-01, +79000000002]']);
+    expect(descriptions).toEqual([
+      '[Contact: Иван Петров; unverified phone: +7 900 000-00-01, +79000000002]',
+    ]);
+  });
+
+  // dev.max.ru's VCF example with a fixed, independently computed test-token HMAC.
+  const vcf =
+    'BEGIN:VCARD\r\nVERSION:3.0\r\nPRODID:ez-vcard 0.10.3\r\nTEL;TYPE=cell:79990000000\r\nFN:Ivan Ivanov\r\nEND:VCARD\r\n';
+  const hash = '5e1fb6ce7f8a565e0b92ce26cbba394f80bb15c6961a7733055c9cbfde69e3fa';
+  const base64 = 'Xh+2zn+KVl4Lks4my7o5T4C7FcaWGnczBVycv95p4/o=';
+
+  it.each([
+    [vcf, hash],
+    [vcf, base64],
+    [vcf.replaceAll('\r\n', '\\r\\n'), hash],
+  ])('verifies the entire signed VCF with CRLF', async (vcf_info, signature) => {
+    const { descriptions } = await collect([
+      { type: 'contact', payload: { vcf_info, hash: signature } },
+    ]);
+    expect(descriptions).toEqual(['[Contact: Ivan Ivanov; MAX-verified phone: 79990000000]']);
+  });
+
+  it.each([
+    { hash: '0'.repeat(64) },
+    { hash: hash + '00' },
+    { hash: 'fake' },
+    { hash: 123 },
+    { hash: undefined },
+    { hash, vcf_info: vcf.replace('Ivan', 'Petr') },
+    { hash, vcf_info: vcf.replace('7999', '7998') },
+    { hash, max_info: { user_id: 43 } },
+  ])('does not trust a missing, invalid or mismatched signature or profile', async (patch) => {
+    const { descriptions } = await collect([
+      { type: 'contact', payload: { vcf_info: vcf, ...patch } },
+    ]);
+    expect(descriptions[0]).toContain('unverified phone:');
+    expect(descriptions[0]).not.toContain('MAX-verified');
+  });
+
+  it('never promotes a signed forward, logs a proof, or verifies a card for another bot', async () => {
+    const debug = vi.fn();
+    const opts = { account: ACCOUNT, log: { debug } } as unknown as MaxMonitorOptions;
+    const body = {
+      mid: 'mid.card',
+      attachments: [{ type: 'contact', payload: { vcf_info: vcf, hash } }],
+    };
+    const message = {
+      sender: { user_id: 42, is_bot: false, first_name: 'Ivan' },
+      recipient: { chat_id: 70, chat_type: 'dialog' },
+      timestamp: Date.now(),
+      body,
+    };
+    const event = normalizeMaxInbound(message, opts)!;
+    const own = await collectMaxInboundContent({ event }, opts);
+    expect(own?.attachmentText).toContain('MAX-verified phone:');
+    const forwarded = normalizeMaxInbound(
+      { ...message, body: null, link: { type: 'forward', message: body } },
+      opts,
+    )!;
+    const copy = await collectMaxInboundContent({ event: forwarded }, opts);
+    expect(copy?.forwardBlock).toContain('unverified phone:');
+    const hidden = normalizeMaxInbound(
+      { ...message, link: { type: 'forward', message: null } },
+      opts,
+    )!;
+    const hiddenCopy = await collectMaxInboundContent({ event: hidden }, opts);
+    expect(hiddenCopy?.attachmentText).toContain('unverified phone:');
+    for (const token of ['another-token', '']) {
+      const other = await collectMaxInboundContent(
+        { event },
+        { ...opts, account: { ...ACCOUNT, token } },
+      );
+      expect(other?.attachmentText).toContain('unverified phone:');
+    }
+    const exposed = JSON.stringify([debug.mock.calls, own, copy]);
+    for (const value of [hash, ACCOUNT.token, 'BEGIN:VCARD']) expect(exposed).not.toContain(value);
   });
 
   it('adds the linked MAX profile and falls back to its name', async () => {

@@ -23,6 +23,8 @@ export function describeMaxLogText(
 
 export interface MaxInboundEvent {
   senderId?: number;
+  /** A forward can have a hidden original (no link.message). Never attest to its sender. */
+  contactSenderId?: number;
   senderName: string;
   senderUsername?: string;
   chatId?: number;
@@ -102,6 +104,8 @@ export function normalizeMaxInbound(
   const trimmed = rawText.trim();
   return {
     senderId,
+    contactSenderId:
+      message.link?.type === 'forward' || message.sender?.is_bot ? undefined : senderId,
     senderName: formatSenderName(message.sender),
     senderUsername: message.sender?.username ?? undefined,
     chatId,

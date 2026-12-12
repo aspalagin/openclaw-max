@@ -10,6 +10,7 @@ import { DEFAULT_ACCOUNT_ID, normalizeAccountId } from 'openclaw/plugin-sdk/core
 import { resolveSecretInputString } from 'openclaw/plugin-sdk/secret-input';
 import { canResolveEnvSecretRefInReadOnlyPath } from 'openclaw/plugin-sdk/secret-ref-readonly';
 
+import type { MaxEventNotifications } from './config-schema.js';
 import type { MaxMarkdownTableMode } from './format.js';
 import {
   bindMaxNetwork,
@@ -40,6 +41,8 @@ export interface MaxAccountConfig {
   >;
   groupPolicy?: string;
   groupAllowFrom?: Array<string | number>;
+  /** Private, bot-specific notices about explicitly selected groups/channels. */
+  eventNotifications?: MaxEventNotifications;
   /** Where core mention patterns apply in groups (core channel mention policy) */
   mentionPatterns?: { mode?: 'allow' | 'deny'; allowIn?: string[]; denyIn?: string[] };
   /** Update transport; default: "webhook" when webhookUrl is set, otherwise "polling" */
@@ -113,7 +116,7 @@ export interface ResolvedMaxAccount {
 
 /**
  * Channel-level keys a named account never inherits: they belong to one bot
- * (token, token file, display name) or to one webhook subscription (transport,
+ * (token, token file, display name, owner notifications) or to one webhook subscription (transport,
  * URL, secret, secret file, HTTP path — a shared path would route two bots to
  * one handler). Top-level-only keys (commands, defaultAccount) are not account
  * settings at all.
@@ -122,6 +125,7 @@ export const MAX_ACCOUNT_OWN_KEYS = [
   'botToken',
   'tokenFile',
   'name',
+  'eventNotifications',
   'transport',
   'webhookUrl',
   'webhookSecret',
@@ -343,6 +347,7 @@ export function readMaxAccount(params: {
       groups: section.groups as MaxAccountConfig['groups'],
       groupPolicy: section.groupPolicy as string | undefined,
       groupAllowFrom: section.groupAllowFrom as Array<string | number> | undefined,
+      eventNotifications: section.eventNotifications as MaxAccountConfig['eventNotifications'],
       transport: section.transport as MaxAccountConfig['transport'],
       webhookUrl: section.webhookUrl as string | undefined,
       webhookSecret: section.webhookSecret as string | undefined,

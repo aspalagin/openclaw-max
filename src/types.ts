@@ -126,8 +126,12 @@ export interface MaxUpdate {
   chat_id?: number;
   user?: MaxUser;
   user_id?: number;
-  inviter_id?: number;
-  /** bot_started deeplink payload / message_removed message_id etc. */
+  inviter_id?: number | null;
+  admin_id?: number | null;
+  muted_until?: number;
+  message_id?: string;
+  post_id?: string;
+  /** bot_started deeplink payload */
   payload?: string | null;
   title?: string;
   is_channel?: boolean;

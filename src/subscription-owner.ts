@@ -105,7 +105,7 @@ export async function removeOwnedMaxSubscription(
   const { api, previous, abortSignal, webhookUrl } = params;
   const path = receiptPath(params.botUserId);
   await verifyMaxSubscriptionOwner(params, previous);
-  const current = await readMaxWebhook(api, webhookUrl);
+  const current = await readMaxWebhook(api, webhookUrl, { allowPreviousFilter: true });
   if (!current || proof(params, previous) !== proof(params, current)) {
     throw new Error('MAX subscription changed during switch; verify ownership manually');
   }

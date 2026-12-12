@@ -145,6 +145,31 @@ describe('MAX startup preflight', () => {
     }
   });
 
+  it('resumes the exact previous filter read-only but rejects it as confirmation of a new POST', async () => {
+    const update_types = MAX_WEBHOOK_UPDATE_TYPES.filter(
+      (type) => !['user_added', 'user_removed', 'dialog_muted', 'dialog_unmuted'].includes(type),
+    ).reverse();
+    const previous = { subscriptions: [{ ...registered, update_types }] };
+    const existing = monitor(webhook, 781269);
+    const warn = vi.fn();
+    existing.opts.log = { warn, info: vi.fn(), error: vi.fn() };
+    existing.api.getSubscriptions.mockResolvedValue(previous);
+    existing.api.setMyCommands.mockImplementation(() => existing.controller.abort());
+    await startMaxPolling(existing.opts);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('previous webhook filter'));
+    expect(existing.api.subscribe).not.toHaveBeenCalled();
+    expect(existing.api.unsubscribe).not.toHaveBeenCalled();
+
+    const fresh = monitor(webhook, 781270);
+    fresh.api.getSubscriptions
+      .mockResolvedValueOnce({ subscriptions: [] })
+      .mockResolvedValueOnce({ subscriptions: [] })
+      .mockResolvedValue(previous);
+    await expect(startMaxPolling(fresh.opts)).rejects.toThrow(/update_types/);
+    expect(fresh.api.subscribe).toHaveBeenCalledOnce();
+    expect(fresh.api.unsubscribe).not.toHaveBeenCalled();
+  });
+
   it('resumes only the account, secret and subscription bound to a saved receipt', async () => {
     const botId = 781251;
     const first = monitor(webhook, botId);
