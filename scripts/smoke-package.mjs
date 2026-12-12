@@ -65,7 +65,7 @@ function run(plugin, phase, version, cwd) {
   );
   assert.equal(readFileSync(join(cwd, 'config.json'), 'utf8'), config);
 }
-for (const version of ['0.9.6', '0.10.1']) {
+for (const version of ['0.9.6', '0.10.1', '0.11.0']) {
   const previous = join(host, 'baselines', version);
   const dir = mkdtempSync(join(host, 'max-smoke-'));
   try {

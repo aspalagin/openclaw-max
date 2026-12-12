@@ -38,7 +38,7 @@ archive is discarded; **do not release a preflight build**.
 
 CI builds one `plugin-package` archive, then checks its SHA-256 before installing it on each
 clean host: Node 24.16.0 and 26.x with the locked OpenClaw, 2026.12.3 and 2026.12.9.
-To reproduce on Linux, use a checkout with the two release commits in its history and the
+To reproduce on Linux, use a checkout with the pinned release commits in its history and the
 dev dependencies installed. Build once (or use the verified CI archive instead of repacking):
 
 ```bash
@@ -59,7 +59,7 @@ for sdk in "$locked" 2026.12.3 2026.12.9; do
 done
 ```
 
-The baselines are local per-file transpilations of pinned 0.9.6 and 0.10.1 Git revisions,
+The baselines are local per-file transpilations of pinned 0.9.6, 0.10.1 and 0.11.0 Git revisions,
 not downloads or reproductions of the published npm archives. Each phase runs in a fresh
 process with a synthetic two-account configuration and temporary state. It checks the secret
 contract, setup and full entry, safe defaults, pending updates and deduplication across an
