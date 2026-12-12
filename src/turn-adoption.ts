@@ -20,21 +20,35 @@ type MaxTurnLifecycle = {
   abortSignal?: AbortSignal;
 };
 
-const adoption = new AsyncLocalStorage<MaxTurnLifecycle>();
+type Receipt = (reason?: MaxQueueDropReason) => Promise<void>;
+type MaxTurnScope = {
+  lifecycle: MaxTurnLifecycle;
+  registerAlias?: (remember: Receipt) => void;
+};
+const adoption = new AsyncLocalStorage<MaxTurnScope>();
+
+/** A message recovered by timestamp also has a real mid. Never consume that
+ * second key while the update can still be retried or returned to the queue. */
+export function deferMaxRecoveredReceipt(remember: Receipt): boolean {
+  const register = adoption.getStore()?.registerAlias;
+  if (!register) return false;
+  register(remember);
+  return true;
+}
 
 export function runWithMaxTurnAdoption<T>(
   lifecycle: MaxTurnLifecycle | MaxTurnLifecycle['onAdopted'],
   dispatch: () => Promise<T>,
 ): Promise<T> {
   return adoption.run(
-    typeof lifecycle === 'function' ? { onAdopted: lifecycle } : lifecycle,
+    { lifecycle: typeof lifecycle === 'function' ? { onAdopted: lifecycle } : lifecycle },
     dispatch,
   );
 }
 
 /** Reply options fragment carrying the current update's lifecycle, if any. */
 export function maxTurnAdoptionReplyOptions(): { turnAdoptionLifecycle?: MaxTurnLifecycle } {
-  const turnAdoptionLifecycle = adoption.getStore();
+  const turnAdoptionLifecycle = adoption.getStore()?.lifecycle;
   return turnAdoptionLifecycle ? { turnAdoptionLifecycle } : {};
 }
 
@@ -63,6 +77,7 @@ async function dispatchAttempt(
   const { complete, abortSignal } = opts;
   let retry: RetryReason | undefined;
   let completion: Promise<void> | undefined;
+  let rememberAlias: Receipt | undefined;
   let dropped = false;
   let deferred = false;
   let wake: (() => void) | undefined;
@@ -75,7 +90,9 @@ async function dispatchAttempt(
   const finish = (reason?: MaxQueueDropReason): Promise<void> => {
     if (retry) return Promise.resolve();
     if (!completion) {
-      completion = complete?.(reason) ?? Promise.resolve();
+      completion = rememberAlias
+        ? rememberAlias(reason).then(() => complete?.(reason))
+        : (complete?.(reason) ?? Promise.resolve());
       if (reason) {
         dropped = true;
         opts.onWarn?.(`${opts.label} dropped by core (${reason}); not replayed`);
@@ -108,7 +125,17 @@ async function dispatchAttempt(
   };
 
   try {
-    await (complete ? runWithMaxTurnAdoption(lifecycle, opts.dispatch) : opts.dispatch());
+    if (complete) {
+      await adoption.run(
+        {
+          lifecycle,
+          registerAlias: (remember) => {
+            rememberAlias = remember;
+          },
+        },
+        opts.dispatch,
+      );
+    } else await opts.dispatch();
   } catch (err) {
     // Only explicit pre-adoption refusals are safe to replay. A normal return
     // racing a stop can be a completed non-agent command; do not replay it.

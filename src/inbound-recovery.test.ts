@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MaxUpdate } from './api.js';
 import { dispatchUpdate } from './dispatch.js';
 import { setMaxRuntime } from './runtime.js';
+import { dispatchMaxUpdate, maxTurnAdoptionReplyOptions } from './turn-adoption.js';
 import { openMaxUpdateJournal, resetMaxUpdateJournalsForTest } from './update-journal.js';
 import { maxUpdateDedupeKey } from './webhook.js';
 
@@ -210,6 +211,37 @@ describe('message_created without a message: recovered by timestamp', () => {
     await dispatchUpdate(bodyless, options({ state, journal }));
     expect(dispatchReply).toHaveBeenCalledTimes(1);
     expect(logged('info')).toContain(`MAX message ${MID} already handled, recovered copy skipped`);
+  });
+
+  it('keeps the recovered mid eligible when a deferred turn is abandoned before restart', async () => {
+    const journal = await tempJournal();
+    const state = fakeState([{ chatId: CHAT_ID, type: 'dialog', lastInboundAt: TS - 1000 }]);
+    const realKey = ['message_created', TS, MID].join(':');
+    const stop = new AbortController();
+    dispatchReply.mockImplementationOnce(async () => {
+      const life = maxTurnAdoptionReplyOptions().turnAdoptionLifecycle!;
+      expect(life.onDeferred?.()).toBe(true);
+      life.onAbandoned?.();
+      stop.abort();
+    });
+    const complete = vi.fn(async () => {});
+    const run = (signal: AbortSignal) =>
+      dispatchMaxUpdate({
+        dispatch: () => dispatchUpdate(bodyless, options({ state, journal, abortSignal: signal })),
+        complete,
+        abortSignal: signal,
+        label: 'recovery',
+        onError: (err) => {
+          throw err;
+        },
+      });
+    expect(await run(stop.signal)).toBe(false);
+    expect(journal.hasCompleted(realKey)).toBe(false);
+    expect(complete).not.toHaveBeenCalled();
+    expect(await run(new AbortController().signal)).toBe(true);
+    expect(journal.hasCompleted(realKey)).toBe(true);
+    expect(dispatchReply).toHaveBeenCalledTimes(2);
+    expect(complete).toHaveBeenCalledOnce();
   });
 
   it('skips the recovered copy when the full update was handled first', async () => {
