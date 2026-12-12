@@ -105,6 +105,27 @@ describe('native MAX message fields', () => {
     expect(api.sendMessage).not.toHaveBeenCalled();
     expect(api.uploadMedia).not.toHaveBeenCalled();
   });
+  it.each([{ maxShareUrl: url }, { message: 'do not redirect' }])(
+    'does not reinterpret a refused chat as a user: %j',
+    async (params) => {
+      vi.mocked(api.sendMessage).mockRejectedValueOnce(
+        new MaxApiError('unknown chat', 404, { code: 'dialog.not.found', message: 'unknown' }),
+      );
+      await expect(act('send', { target: '12345', ...params })).rejects.toThrow('unknown chat');
+      expect(api.sendMessage).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(api.sendMessage).mock.calls[0][1]).toEqual({ chat_id: 12345 });
+    },
+  );
+  it('counts the keyboard in the last album without dropping media', async () => {
+    await act('sendAttachment', {
+      attachments: Array.from({ length: 12 }, () => one),
+      maxButtons: [[geo]],
+    });
+    const sent = vi.mocked(api.sendMessage).mock.calls.map(([body]) => body.attachments);
+    expect(sent.map((a) => a?.length)).toEqual([11, 2]);
+    expect(sent.flat().filter((a) => a?.type === 'image')).toHaveLength(12);
+    expect(sent[1]?.at(-1)?.type).toBe('inline_keyboard');
+  });
   it('checks DNS and scope before any share', async () => {
     const dns = vi.mocked(resolvePinnedHostnameWithPolicy);
     dns.mockClear();

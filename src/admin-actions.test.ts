@@ -17,6 +17,7 @@ beforeEach(() => {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: string, init: RequestInit) => {
+      expect(init.redirect).toBe('error');
       const url = new URL(input);
       calls.push({
         method: init.method!,

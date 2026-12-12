@@ -7,6 +7,7 @@ import { getMaxLogger } from '../runtime.js';
 import { buildMaxBody } from './body.js';
 import { buildInlineKeyboard } from './buttons.js';
 import {
+  MAX_VISUAL_MEDIA_PER_MESSAGE,
   groupMaxMedia,
   isPublicImageLink,
   loadMaxMediaSource,
@@ -186,6 +187,10 @@ export async function sendMaxMediaGroup(
   const api = new MaxApi({ token, dispatch: opts.dispatch });
   const { onError, onConfirmed, ...sendOpts } = opts;
   const groups = groupMaxMedia(sources);
+  // MAX counts the keyboard as one of the last album's 12 attachments.
+  const tail = groups.at(-1);
+  if (sendOpts.buttons?.length && tail?.length === MAX_VISUAL_MEDIA_PER_MESSAGE)
+    groups.push(tail.splice(-1));
   const messageIds: string[] = [];
   for (let index = 0; index < groups.length; index += 1) {
     const first = index === 0;

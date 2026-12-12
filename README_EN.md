@@ -278,7 +278,7 @@ A named account that inherits an `open` policy logs a warning at start with the 
 
 Basic actions: `read`, `send`, `sendAttachment`, `sticker`, `edit`, `delete`, `pin`, `unpin`.
 
-Targets: `user:<id>` for a private dialog, a numeric chat id for a group or channel (for example `-70000000000001`). `@username` and max.ru links are not supported by the MAX Bot API and are rejected with a clear error. A bare positive number that MAX answers with `dialog.not.found` is retried once as a user id.
+Targets: `user:<id>` for a private dialog, a numeric chat id for a group or channel (for example `-70000000000001`). `@username` and max.ru links are not supported by the MAX Bot API and are rejected with a clear error. The `message` tool never retries a refused chat ID as a user ID. Address a user explicitly with `user:<id>`.
 
 ```
 message(action="send", target="user:12345678", message="Hello")
