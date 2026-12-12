@@ -774,7 +774,7 @@ describe('per-chat send limiter (2 messages/s)', () => {
     const calls: string[] = [];
     global.fetch = vi.fn(async (url: string, init?: { method?: string }) => {
       calls.push(`${init?.method} ${new URL(url).pathname}${new URL(url).search}`);
-      return { ok: true, status: 200, json: async () => ({ success: true }) };
+      return { ok: true, status: 200, json: async () => ({ message: { body: { mid: 'm' } } }) };
     }) as never;
     const api = new MaxApi({ token: MOCK_TOKEN, baseUrl: MOCK_BASE_URL, sendLimiter });
     const otherBot = new MaxApi({ token: 'other-token', baseUrl: MOCK_BASE_URL, sendLimiter });
@@ -795,7 +795,7 @@ describe('per-chat send limiter (2 messages/s)', () => {
 
   it('can be disabled with sendLimiter: null', async () => {
     vi.useFakeTimers();
-    global.fetch = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) })) as never;
+    global.fetch = vi.fn(async () => Response.json({ message: { body: { mid: 'm' } } }));
     const api = new MaxApi({ token: MOCK_TOKEN, baseUrl: MOCK_BASE_URL, sendLimiter: null });
     await Promise.all([1, 2, 3, 4].map(() => api.sendMessage({ text: 't' }, { chat_id: 1 })));
     expect(global.fetch).toHaveBeenCalledTimes(4);

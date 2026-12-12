@@ -11,6 +11,7 @@ import { getAgentScopedMediaLocalRoots } from 'openclaw/plugin-sdk/media-local-r
 import { type ResolvedMaxAccount, resolveMaxAccount } from './accounts.js';
 import { MaxApi } from './api.js';
 import { assertCommentFields, assertCommentPost, commentMid, sendTextComment } from './comments.js';
+import { toMaxDeliveryError } from './delivery-outcome.js';
 import { resolveMaxTableMode, toMaxMarkdown } from './format.js';
 import {
   isMaxPinEnabled,
@@ -61,6 +62,31 @@ function resolveOutboundLocalMedia(
 type Outbound = NonNullable<MaxChannelPlugin['outbound']>;
 type TextContext = Parameters<NonNullable<Outbound['sendText']>>[0];
 
+/** A direct send can span multiple platform messages. Tell the host about
+ * each receipt before any later I/O (including the next custody check).
+ * Keep the first mid as the primary result for delivery.pin. */
+async function withReceipts(
+  ctx: TextContext,
+  send: (confirmed: (messageId: string) => Promise<void>) => Promise<void>,
+) {
+  const messageIds: string[] = [];
+  try {
+    ctx.signal?.throwIfAborted();
+    await send(async (messageId) => {
+      messageIds.push(messageId);
+      await ctx.onDeliveryResult?.({ channel: 'max', messageId });
+    });
+  } catch (err) {
+    throw toMaxDeliveryError(err, { messageIds, texts: [] });
+  }
+  if (!messageIds.length) throw new Error('MAX send produced no receipt');
+  return {
+    channel: 'max' as const,
+    messageId: messageIds[0],
+    ...(messageIds.length > 1 ? { meta: { messageIds } } : {}),
+  };
+}
+
 async function deliverComment(ctx: TextContext, payload?: Record<string, unknown>) {
   const postId = commentMid(ctx.threadId);
   if (ctx.silent || ctx.mediaUrl || ctx.audioAsVoice || ctx.forceDocument || ctx.gifPlayback) {
@@ -71,15 +97,13 @@ async function deliverComment(ctx: TextContext, payload?: Record<string, unknown
   if (!account.token) throw new Error('MAX bot token not configured');
   if (!createActionGate(account.config.actions)('send'))
     throw new Error('MAX action "send" is disabled by channels.max.actions');
-  const api = new MaxApi({ token: account.token });
+  const api = new MaxApi({ token: account.token, dispatch: ctx });
   await assertCommentPost(api, ctx.to, postId);
   const replyTo =
     ctx.replyToId ?? (payload?.replyToId == null ? undefined : commentMid(payload.replyToId));
-  const messageId = await sendTextComment(api, account, postId, ctx.text, replyTo, () => {
-    ctx.signal?.throwIfAborted();
-    ctx.assertDirectAdapterHandoff?.();
+  return withReceipts(ctx, async (confirmed) => {
+    await confirmed(await sendTextComment(api, account, postId, ctx.text, replyTo));
   });
-  return { channel: 'max' as const, messageId };
 }
 
 /** Direct delivery with markdown chunks of at most 4000 characters. */
@@ -119,7 +143,7 @@ export const maxOutboundAdapter: NonNullable<MaxChannelPlugin['outbound']> = {
     await pinMaxMessage(target.to, messageId, {
       token: account.token,
       pinNotify: pin.notify === true,
-      beforeRequest: assertDirectAdapterHandoff,
+      dispatch: { assertDirectAdapterHandoff },
     });
   },
 
@@ -155,20 +179,20 @@ export const maxOutboundAdapter: NonNullable<MaxChannelPlugin['outbound']> = {
     if (mediaUrls.length) {
       // Albums: up to 12 images/videos per message, caption on the first,
       // buttons on the last; report the first message (delivery.pin).
-      const result = await sendMaxMediaGroup(to, effectiveText, mediaUrls, {
-        token: account.token,
-        replyToMessageId: replyToId ?? undefined,
-        format: 'markdown',
-        buttons,
-        ...sendFlags,
-        mediaMaxBytes: (account.config.mediaMaxMb ?? 20) * 1024 * 1024,
-        localMedia: resolveOutboundLocalMedia(cfg, ctx),
-        asVoice: ctx.audioAsVoice === true || payload.audioAsVoice === true,
+      return withReceipts(ctx, async (confirmed) => {
+        await sendMaxMediaGroup(to, effectiveText, mediaUrls, {
+          dispatch: ctx,
+          onConfirmed: confirmed,
+          token: account.token,
+          replyToMessageId: replyToId ?? undefined,
+          format: 'markdown',
+          buttons,
+          ...sendFlags,
+          mediaMaxBytes: (account.config.mediaMaxMb ?? 20) * 1024 * 1024,
+          localMedia: resolveOutboundLocalMedia(cfg, ctx),
+          asVoice: ctx.audioAsVoice === true || payload.audioAsVoice === true,
+        });
       });
-      return {
-        channel: 'max',
-        messageId: result.messageIds[0] ?? '',
-      };
     }
 
     // MAX caps a message at 4000 characters: split, keyboard on the last
@@ -178,81 +202,48 @@ export const maxOutboundAdapter: NonNullable<MaxChannelPlugin['outbound']> = {
       effectiveText.length > chunkLimit
         ? getMaxRuntime().channel.text.chunkMarkdownText(effectiveText, chunkLimit)
         : [effectiveText];
-    let firstMessageId = '';
-    for (let index = 0; index < chunks.length; index += 1) {
-      const result = await sendMaxMessage(to, chunks[index], {
-        token: account.token,
-        replyToMessageId: index === 0 ? (replyToId ?? undefined) : undefined,
-        format: 'markdown',
-        buttons: index === chunks.length - 1 ? buttons : undefined,
-        ...sendFlags,
-      });
-      if (index === 0) firstMessageId = result.messageId;
-    }
-
-    return {
-      channel: 'max',
-      messageId: firstMessageId,
-    };
-  },
-
-  sendText: async (ctx) => {
-    if (ctx.threadId != null) return deliverComment(ctx);
-    const { to, text, accountId, replyToId, silent } = ctx;
-    const cfg = await loadMaxConfig();
-    const account = resolveMaxAccount({ cfg, accountId });
-    if (!account.token) throw new Error('MAX bot token not configured');
-
-    const result = await sendMaxMessage(to, formatMaxText(text, account), {
-      token: account.token,
-      replyToMessageId: replyToId ?? undefined,
-      format: 'markdown',
-      ...resolveMaxSendFlags(account.config, { silent }),
+    return withReceipts(ctx, async (confirmed) => {
+      for (let index = 0; index < chunks.length; index += 1) {
+        const result = await sendMaxMessage(to, chunks[index], {
+          dispatch: ctx,
+          token: account.token,
+          replyToMessageId: index === 0 ? (replyToId ?? undefined) : undefined,
+          format: 'markdown',
+          buttons: index === chunks.length - 1 ? buttons : undefined,
+          ...sendFlags,
+        });
+        await confirmed(result.messageId);
+      }
     });
-
-    return {
-      channel: 'max',
-      messageId: result.messageId,
-    };
   },
 
-  sendMedia: async (ctx) => {
-    if (ctx.threadId != null) return deliverComment(ctx);
-    const { to, mediaUrl, accountId, replyToId } = ctx;
-    const cfg = await loadMaxConfig();
-    const account = resolveMaxAccount({ cfg, accountId });
-    if (!account.token) throw new Error('MAX bot token not configured');
-    const sendFlags = resolveMaxSendFlags(account.config, { silent: ctx.silent });
-    const text = formatMaxText(ctx.text, account);
-
-    if (!mediaUrl) {
-      // No media, send as text
-      const result = await sendMaxMessage(to, text, {
-        token: account.token,
-        replyToMessageId: replyToId ?? undefined,
-        format: 'markdown',
-        ...sendFlags,
-      });
-      return {
-        channel: 'max',
-        messageId: result.messageId,
-      };
-    }
-
-    // Upload and send media
-    const result = await sendMaxMediaMessage(to, text, mediaUrl, {
-      token: account.token,
-      replyToMessageId: replyToId ?? undefined,
-      format: 'markdown',
-      ...sendFlags,
-      mediaMaxBytes: (account.config.mediaMaxMb ?? 20) * 1024 * 1024,
-      localMedia: resolveOutboundLocalMedia(cfg, ctx),
-      asVoice: ctx.audioAsVoice === true,
-    });
-
-    return {
-      channel: 'max',
-      messageId: result.messageId,
-    };
-  },
+  sendText: (ctx) => deliverSingle(ctx),
+  sendMedia: (ctx) => deliverSingle(ctx, ctx.mediaUrl),
 };
+
+async function deliverSingle(ctx: TextContext, mediaUrl?: string) {
+  if (ctx.threadId != null) return deliverComment(ctx);
+  const { to, accountId, replyToId } = ctx;
+  const cfg = await loadMaxConfig();
+  const account = resolveMaxAccount({ cfg, accountId });
+  if (!account.token) throw new Error('MAX bot token not configured');
+  const text = formatMaxText(ctx.text, account);
+  const opts = {
+    dispatch: ctx,
+    token: account.token,
+    replyToMessageId: replyToId ?? undefined,
+    format: 'markdown' as const,
+    ...resolveMaxSendFlags(account.config, { silent: ctx.silent }),
+  };
+  return withReceipts(ctx, async (confirmed) => {
+    const result = mediaUrl
+      ? await sendMaxMediaMessage(to, text, mediaUrl, {
+          ...opts,
+          mediaMaxBytes: (account.config.mediaMaxMb ?? 20) * 1024 * 1024,
+          localMedia: resolveOutboundLocalMedia(cfg, ctx),
+          asVoice: ctx.audioAsVoice === true,
+        })
+      : await sendMaxMessage(to, text, opts);
+    await confirmed(result.messageId);
+  });
+}

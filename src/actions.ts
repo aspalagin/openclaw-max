@@ -28,6 +28,7 @@ import {
   resolveCommentPost,
   sendTextComment,
 } from './comments.js';
+import { isMaxDeliveryRefusal } from './delivery-outcome.js';
 import { resolveMaxTableMode, toMaxMarkdown } from './format.js';
 import { sanitizeMaxFileName } from './media-temp.js';
 import {
@@ -45,6 +46,7 @@ import {
   type MaxLocalMediaAccess,
   type MaxMediaSendOptions,
   type MaxMediaSource,
+  type MaxSendButton,
   pinMaxMessage,
   readMaxChannelButtons,
   readMaxSendButtons,
@@ -195,7 +197,7 @@ async function sendMaxMediaSources(
     const result = await sendMaxMediaMessage(to, caption, sources[0], opts);
     return {
       messageId: result.messageId,
-      messageIds: result.messageId ? [result.messageId] : [],
+      messageIds: [result.messageId],
       chatType: result.raw.message?.recipient?.chat_type,
     };
   }
@@ -206,13 +208,13 @@ async function sendMaxMediaSources(
   const { messageIds } = await sendMaxMediaGroup(to, caption, sources, {
     ...opts,
     onError: (err, failed) => {
-      firstError ??= err;
+      if (!firstError || !isMaxDeliveryRefusal(err)) firstError = err;
       errors.push(`${failed.map(describeMaxMediaSource).join(', ')}: ${String(err)}`);
     },
   });
-  if (messageIds.length === 0 && firstError !== undefined) throw firstError;
+  if (!messageIds.length) throw firstError ?? new Error('MAX media send produced no receipt');
   return {
-    messageId: messageIds[0] ?? '',
+    messageId: messageIds[0],
     messageIds,
     ...(errors.length ? { mediaErrors: errors } : {}),
   };
@@ -225,7 +227,9 @@ function mediaResultExtra(result: {
 }): Record<string, unknown> {
   return {
     ...(result.messageIds.length > 1 ? { messageIds: result.messageIds } : {}),
-    ...(result.mediaErrors ? { mediaErrors: result.mediaErrors } : {}),
+    ...(result.mediaErrors
+      ? { outcome: 'partial', messageIds: result.messageIds, mediaErrors: result.mediaErrors }
+      : {}),
   };
 }
 
@@ -314,7 +318,7 @@ async function handleCommentAction(
   const commentId =
     isMutation || params.messageId != null ? commentMid(params.messageId) : undefined;
   await assertMaxActionInScope(ctx, account, { to });
-  const api = new MaxApi({ token: account.token });
+  const api = new MaxApi({ token: account.token, dispatch: ctx });
   await assertCommentPost(api, to, postId);
   if (isMutation && commentId)
     await assertCommentAuthorInScope(ctx, account, api, to, postId, commentId);
@@ -328,14 +332,7 @@ async function handleCommentAction(
   const text = action === 'delete' ? '' : readStringParam(params, 'message', { required: true });
   if (action === 'send') {
     const replyTo = params.replyTo == null ? ctx.reply?.replyToId : commentMid(params.replyTo);
-    const messageId = await sendTextComment(
-      api,
-      account,
-      postId,
-      text,
-      replyTo,
-      ctx.assertDirectAdapterHandoff,
-    );
+    const messageId = await sendTextComment(api, account, postId, text, replyTo);
     return jsonResult({ ok: true, to, threadId: postId, messageId });
   }
   ctx.assertDirectAdapterHandoff?.();
@@ -466,9 +463,12 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
 
     // Notification and link-preview options of sends: core's `silent` flag
     // beats the account defaults (channels.max.notify / disableLinkPreview).
-    const sendFlags = resolveMaxSendFlags(account.config, {
-      silent: typeof params.silent === 'boolean' ? params.silent : undefined,
-    });
+    const sendFlags = {
+      ...resolveMaxSendFlags(account.config, {
+        silent: typeof params.silent === 'boolean' ? params.silent : undefined,
+      }),
+      dispatch: ctx,
+    };
     // MAX dialect and tables of the account (markdown.tables), before chunking.
     const formatText = (text: string) =>
       toMaxMarkdown(text, { tableMode: resolveMaxTableMode(account.config) });
@@ -507,10 +507,12 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
         chatType?: string,
         extra: Record<string, unknown> = {},
       ) => {
-        if (!pin || !messageId) return jsonResult({ ok: true, to, messageId, ...extra });
+        if (extra.outcome === 'partial') return jsonResult({ ok: false, to, messageId, ...extra });
+        if (!pin) return jsonResult({ ok: true, to, messageId, ...extra });
         try {
           const pinned = await pinMaxMessage(to, messageId, {
             token: account.token,
+            dispatch: ctx,
             pinNotify: pin.notify === true,
             chatType,
           });
@@ -526,9 +528,9 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
           }
           return jsonResult({ ok: true, to, messageId, ...extra, pinned: true });
         } catch (err) {
-          if (pin.required) throw err;
           return jsonResult({
-            ok: true,
+            ok: !pin.required,
+            ...(pin.required ? { outcome: 'partial' } : {}),
             to,
             messageId,
             ...extra,
@@ -538,36 +540,51 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
         }
       };
 
-      // Core normally renders presentation through the outbound adapter; this
-      // path covers direct plugin dispatch with the same render policy.
-      if (presentation) {
-        const rendered = await materializeMaxPresentation({ text: content, presentation });
-        const renderedButtons = readMaxChannelButtons(rendered.channelData);
-        const text = formatText(rendered.text ?? '');
+      const replyTo = readStringParam(params, 'replyTo');
+      const sendText = async (text: string, buttons?: MaxSendButton[][]) => {
         const chunkLimit = resolveMaxTextChunkLimit(cfg, account.accountId);
         const chunks =
           text.length > chunkLimit
             ? getMaxRuntime().channel.text.chunkMarkdownText(text, chunkLimit)
             : [text];
-        let firstMessageId = '';
+        const messageIds: string[] = [];
         let firstChatType: string | undefined;
-        for (let index = 0; index < chunks.length; index += 1) {
-          const sent = await sendMaxMessage(to, chunks[index], {
-            token: account.token,
-            ...sendFlags,
-            replyToMessageId:
-              index === 0 ? (readStringParam(params, 'replyTo') ?? undefined) : undefined,
-            format: 'markdown',
-            buttons: index === chunks.length - 1 ? renderedButtons : undefined,
-          });
-          if (index === 0) {
-            firstMessageId = sent.messageId;
-            firstChatType = sent.raw.message?.recipient?.chat_type;
+        try {
+          for (let index = 0; index < chunks.length; index += 1) {
+            const sent = await sendMaxMessage(to, chunks[index], {
+              token: account.token,
+              ...sendFlags,
+              replyToMessageId: index === 0 ? replyTo : undefined,
+              format: 'markdown',
+              buttons: index === chunks.length - 1 ? buttons : undefined,
+            });
+            messageIds.push(sent.messageId);
+            if (index === 0) firstChatType = sent.raw.message?.recipient?.chat_type;
           }
+        } catch (error) {
+          if (!messageIds.length) throw error;
+          return jsonResult({
+            ok: false,
+            outcome: 'partial',
+            to,
+            messageId: messageIds[0],
+            messageIds,
+            error: String(error),
+          });
         }
-        return withPin(firstMessageId, firstChatType);
+        if (!messageIds.length) throw new Error('MAX text send produced no receipt');
+        return withPin(messageIds[0], firstChatType, messageIds.length > 1 ? { messageIds } : {});
+      };
+
+      // Core normally renders presentation through the outbound adapter; this
+      // path covers direct plugin dispatch with the same render policy.
+      if (presentation) {
+        const rendered = await materializeMaxPresentation({ text: content, presentation });
+        return sendText(
+          formatText(rendered.text ?? ''),
+          readMaxChannelButtons(rendered.channelData),
+        );
       }
-      const replyTo = readStringParam(params, 'replyTo');
       const stickerId = readStringParam(params, 'stickerId');
 
       // Inline keyboard buttons: [[{text, type?, payload?|callback_data?, url?, webApp?}]]
@@ -637,14 +654,7 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
         return withPin(result.messageId, result.chatType, mediaResultExtra(result));
       }
 
-      const result = await sendMaxMessage(to, content, {
-        token: account.token,
-        ...sendFlags,
-        replyToMessageId: replyTo ?? undefined,
-        format: 'markdown',
-        buttons,
-      });
-      return withPin(result.messageId, result.raw.message?.recipient?.chat_type);
+      return sendText(content, buttons);
     }
 
     if (action === 'edit') {
@@ -743,7 +753,7 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
           asVoice: readAsVoiceParam(params),
         });
         return jsonResult({
-          ok: true,
+          ok: !result.mediaErrors,
           to,
           messageId: result.messageId,
           ...mediaResultExtra(result),

@@ -578,10 +578,17 @@ export async function processIncomingMessage(
               kind: info.kind,
             });
           if (progress && info.kind === 'final') {
-            await progress.deliverFinal({ isError: payload.isError === true, send });
-          } else {
-            await send();
+            // Progress may consume a final itself. Return only actual send receipts.
+            let receipt: Awaited<ReturnType<typeof send>> | undefined;
+            await progress.deliverFinal({
+              isError: payload.isError === true,
+              send: async () => {
+                receipt = await send();
+              },
+            });
+            return receipt;
           }
+          return send();
         },
         onError: (err, info) => {
           log?.error(`[${account.accountId}] MAX ${info.kind} reply failed: ${String(err)}`);

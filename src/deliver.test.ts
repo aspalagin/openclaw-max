@@ -252,13 +252,17 @@ describe('delivery errors follow the SDK contract', () => {
     const err = await rejection(deliver({ text: 'answer' }, { callbackId: 'cb.1' }));
 
     expect(err).toBeInstanceOf(PlatformMessageNotDispatchedError);
+    expect(calls).toHaveLength(1);
   });
 
   it('resolves cleanly when everything is delivered, buttons on the last chunk', async () => {
     useChunks(['part 1', 'part 2']);
     mockFetch(sent('mid.1'), sent('mid.2'));
 
-    await deliver({ text: 'long answer', channelData: BUTTONS });
+    await expect(deliver({ text: 'long answer', channelData: BUTTONS })).resolves.toMatchObject({
+      visibleReplySent: true,
+      messageIds: ['mid.1', 'mid.2'],
+    });
 
     expect(posts().map((c) => Boolean(c.body.attachments))).toEqual([false, true]);
   });
@@ -301,6 +305,25 @@ describe('edit streaming: long and refused finals', () => {
     expect(draft.messageId).toBe('mid.draft');
     return draft;
   }
+
+  it('does not repeat a draft POST after losing its confirmation', async () => {
+    mockFetch([200, {}]);
+    const draft = createMaxDraftStream({ account: ACCOUNT, chatId: '70', log: LOG });
+    const text = 'Draft of the answer, long enough to be sent';
+    await draft.update(text);
+    await expect(deliver({ text }, { draft })).rejects.toThrow('delivery unknown');
+    expect(posts()).toHaveLength(1);
+  });
+
+  it('does not discard or repost a final draft edit with a lost response', async () => {
+    mockFetch(sent('mid.draft'), [502, {}]);
+    const draft = await startDraft();
+    await expect(deliver({ text: 'answer' }, { draft })).rejects.toMatchObject({
+      deliveryResult: { messageIds: ['mid.draft'] },
+    });
+    await draft.discard();
+    expect(calls.map((c) => c.method)).toEqual(['POST', 'PUT']);
+  });
 
   it('puts the first chunk into the draft and sends the rest, buttons on the last', async () => {
     useChunks(['chunk 1', 'chunk 2', 'chunk 3']);

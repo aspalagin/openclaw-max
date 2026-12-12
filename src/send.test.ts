@@ -5,7 +5,8 @@
 import type { OpenClawConfig } from 'openclaw/plugin-sdk/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { MaxApi, MaxRequestTimeoutError } from './api.js';
+import { MaxApi, MaxApiError, MaxApiResultError, MaxRequestTimeoutError } from './api.js';
+import { MaxUnconfirmedDeliveryError } from './delivery-confirmation.js';
 import {
   deleteMaxMessage,
   detectMaxMediaType,
@@ -47,21 +48,48 @@ describe('MAX Message Sending', () => {
       expect(global.fetch).toHaveBeenCalled();
     });
 
-    it('retries a text send once when the client deadline fires, then succeeds', async () => {
-      const spy = vi
-        .spyOn(MaxApi.prototype, 'sendMessage')
-        .mockRejectedValueOnce(
-          new MaxRequestTimeoutError('POST', '/messages', 30_000, 'awaiting-response'),
-        )
-        .mockResolvedValueOnce({
-          message: { body: { mid: 'msg-retry' }, timestamp: Date.now(), recipient: { chat_id: 1 } },
-        } as never);
+    it.each(['awaiting-response', 'reading-body'] as const)(
+      'does not repeat an accepted POST after a timeout (%s)',
+      async (phase) => {
+        const accepted: string[] = [];
+        const timeout = new MaxRequestTimeoutError('POST', '/messages', 30_000, phase);
+        const spy = vi.spyOn(MaxApi.prototype, 'sendMessage').mockImplementation(async (body) => {
+          accepted.push(String(body.text));
+          throw timeout;
+        });
+        try {
+          await expect(
+            sendMaxMessage('1', 'Hello', { token: MOCK_TOKEN, format: 'markdown' }),
+          ).rejects.toBe(timeout);
+          expect(accepted).toEqual(['Hello']);
+        } finally {
+          spy.mockRestore();
+        }
+      },
+    );
 
-      const result = await sendMaxMessage('1', 'Hello', { token: MOCK_TOKEN });
+    it.each([
+      '{',
+      'null',
+      '{}',
+      '{"success":true}',
+      ...['', '  ', 1, null].map((mid) => JSON.stringify({ message: { body: { mid } } })),
+    ])('reports unknown on an invalid confirmation %s without repeating the POST', async (body) => {
+      global.fetch = vi.fn(async () => new Response(body));
+      await expect(
+        sendMaxMessage('1', 'Hello', { token: MOCK_TOKEN, format: 'markdown' }),
+      ).rejects.toThrow(MaxUnconfirmedDeliveryError);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
 
-      expect(result.messageId).toBe('msg-retry');
-      expect(spy).toHaveBeenCalledTimes(2);
-      spy.mockRestore();
+    it('does not reformat or retry success=false, even with a mid', async () => {
+      global.fetch = vi.fn(async () =>
+        Response.json({ success: false, code: 'mock.refusal', message: { body: { mid: 'm' } } }),
+      );
+      await expect(
+        sendMaxMessage('1', 'Hello', { token: MOCK_TOKEN, format: 'markdown' }),
+      ).rejects.toThrow(MaxApiResultError);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
     });
 
     it('retries a bare positive id as user_id once when MAX answers dialog.not.found', async () => {
@@ -891,12 +919,12 @@ describe('albums and images by URL', () => {
     ]);
   });
 
-  it('keeps sending the rest when onError is given', async () => {
+  it('keeps sending independent groups after an explicit refusal when onError is given', async () => {
     const { sendMaxMediaGroup } = await import('./send.js');
     uploads();
     const send = vi
       .spyOn(MaxApi.prototype, 'sendMessage')
-      .mockRejectedValueOnce(new Error('boom'))
+      .mockRejectedValueOnce(new MaxApiError('refused', 403))
       .mockResolvedValueOnce({ message: { body: { mid: 'm-2' } } } as never);
     const onError = vi.fn();
     const { localMedia, paths } = await mediaDir(['a.pdf', 'b.pdf']);
