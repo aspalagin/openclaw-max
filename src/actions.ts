@@ -79,12 +79,12 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
           visibility: 'all-configured',
           properties: accessFields(reads, canForward, admin),
         },
+        MAX_MEDIA_TOOL_SCHEMA,
       ],
       // presentation → inline keyboard + MAX markdown (presentation.ts);
       // delivery-pin → PUT /chats/{chatId}/pin on the sent message, only
       // while the pin action is on (it gates every pin).
       capabilities: gate('pin') ? ['presentation', 'delivery-pin'] : ['presentation'],
-      schema: [MAX_MEDIA_TOOL_SCHEMA],
       mediaSourceParams: {
         send: mediaSourceParams,
         sendAttachment: mediaSourceParams,

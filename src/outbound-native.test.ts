@@ -62,6 +62,18 @@ describe('native MAX message fields', () => {
       'maxShareUrl',
     ]);
   });
+  it('exposes native options together with read and forward fields in the SDK adapter', () => {
+    const description = maxMessageActions.describeMessageTool!({ cfg } as never)!;
+    const schema = description.schema;
+    const fields = Object.assign(
+      {},
+      ...(Array.isArray(schema) ? schema : [schema]).map((part) => part?.properties),
+    );
+    for (const key of ['maxFormat', 'maxButtons', 'maxShareUrl', 'maxView', 'maxForward']) {
+      expect(fields).toHaveProperty(key);
+    }
+    expect(fields).not.toHaveProperty('maxConfirm');
+  });
   it('sends an explicit share, not the linked page as media; keeps reply and caption', async () => {
     await act('sendAttachment', { maxShareUrl: url });
     await act('send', { message: html, maxShareUrl: url, maxFormat: 'html', replyTo: 'mid.q' });
