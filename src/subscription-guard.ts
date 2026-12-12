@@ -8,7 +8,11 @@ import {
   resolveMaxAccountNetwork,
 } from './accounts.js';
 import { MaxApi, type MaxSubscription } from './api.js';
-import { type MaxMonitorOptions, resolveMaxTransport } from './monitor-types.js';
+import {
+  MAX_WEBHOOK_UPDATE_TYPES,
+  type MaxMonitorOptions,
+  resolveMaxTransport,
+} from './monitor-types.js';
 import { canonicalMaxWebhookUrl, resolveMaxWebhookPath } from './webhook.js';
 
 export function maxWebhookUrl(opts: MaxMonitorOptions): string | undefined {
@@ -54,6 +58,15 @@ export async function readMaxWebhook(
     subscriptions.some((item) => canonicalMaxWebhookUrl(item.url) !== expected)
   ) {
     throw new Error('MAX conflicting webhook subscription; verify ownership before switching URLs');
+  }
+  // An omitted filter can mean all events. An explicit one must match our POST.
+  const types = subscriptions[0]?.update_types;
+  if (
+    types != null &&
+    (types.length !== MAX_WEBHOOK_UPDATE_TYPES.length ||
+      MAX_WEBHOOK_UPDATE_TYPES.some((type) => !types.includes(type)))
+  ) {
+    throw new Error('MAX webhook update_types mismatch; inspect GET /subscriptions');
   }
   return subscriptions[0];
 }

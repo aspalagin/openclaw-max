@@ -668,6 +668,7 @@ describe('MaxApi', () => {
         expect.stringContaining('/subscriptions'),
         expect.objectContaining({
           method: 'DELETE',
+          redirect: 'error',
         }),
       );
     });

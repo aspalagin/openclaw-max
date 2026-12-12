@@ -32,6 +32,12 @@ export { resolveMaxWebhookSecret } from './webhook-secret.js';
 /** How often webhook mode re-checks that MAX still holds our subscription. */
 export const MAX_SUBSCRIPTION_CHECK_INTERVAL_MS = 12 * 60 * 1000;
 
+async function readVerifiedWebhook(owner: MaxSubscriptionOwner & { api: MaxApi }) {
+  const item = await readMaxWebhook(owner.api, owner.webhookUrl);
+  if (item) await verifyMaxSubscriptionOwner(owner, item, true);
+  return item;
+}
+
 /** A tick may restore a dropped subscription, never replace another one. Drain
  * in-flight writes before releasing the account's exclusive consumer lease. */
 export function startMaxSubscriptionWatch(
@@ -43,15 +49,15 @@ export function startMaxSubscriptionWatch(
     checkPeers?: () => Promise<void>;
   },
 ): () => Promise<void> {
-  const { api, accountId, webhookUrl, abortSignal, log } = params;
+  const { accountId, abortSignal, log } = params;
   let pending: Promise<void> | undefined;
   let stopped = false;
   const check = async (): Promise<void> => {
     try {
-      if (await readMaxWebhook(api, webhookUrl)) return;
+      if (await readVerifiedWebhook(params)) return;
       if (stopped) return;
       await params.checkPeers?.();
-      if (stopped || (await readMaxWebhook(api, webhookUrl))) return;
+      if (stopped || (await readVerifiedWebhook(params))) return;
       if (stopped) return;
     } catch (err) {
       log?.warn(`[${accountId}] MAX subscription check failed: ${String(err)}`);
@@ -105,6 +111,8 @@ export async function startMaxWebhook(
     secret: webhookSecret,
     log,
   };
+  // Reject conflicts before exposing a route, even while recovering the queue.
+  if (existing) await verifyMaxSubscriptionOwner(subscription, existing, true);
   log?.info(`[${account.accountId}] MAX webhook mode`);
 
   // Like Telegram webhook mode: no transport-activity timestamp, so the health
@@ -210,7 +218,11 @@ export async function startMaxWebhook(
     stopWatch = startMaxSubscriptionWatch({
       ...subscription,
       abortSignal,
-      checkPeers: () => checkMaxPeers(opts, webhookUrl),
+      checkPeers: async () => {
+        await checkMaxPeers(opts, webhookUrl);
+        if ((await resolveMaxWebhookSecret(account, opts.state, false)) !== webhookSecret)
+          throw new Error('MAX webhook secret changed; restart before re-subscribing');
+      },
     });
 
     // Runs until abort; every dispatch starts here, under the account task.

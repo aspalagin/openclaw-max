@@ -12,7 +12,6 @@ import { writeJsonFileAtomically } from 'openclaw/plugin-sdk/json-store';
 import { resolveStateDir } from 'openclaw/plugin-sdk/state-paths';
 
 import type { MaxApi, MaxSubscription } from './api.js';
-import { MAX_WEBHOOK_UPDATE_TYPES } from './monitor-types.js';
 import { readMaxSubscriptions, readMaxWebhook } from './subscription-guard.js';
 import { canonicalMaxWebhookUrl, subscribeMaxWebhook } from './webhook.js';
 
@@ -48,12 +47,7 @@ export async function createMaxSubscription(
   const { api, webhookUrl, secret, log, accountId, botUserId } = params;
   await subscribeMaxWebhook({ api, webhookUrl, secret });
   const item = await readMaxWebhook(api, webhookUrl);
-  if (
-    !item ||
-    (item.update_types &&
-      JSON.stringify([...item.update_types].sort()) !==
-        JSON.stringify([...MAX_WEBHOOK_UPDATE_TYPES].sort()))
-  ) {
+  if (!item) {
     throw new Error(
       'MAX did not confirm the requested webhook subscription; inspect GET /subscriptions',
     );

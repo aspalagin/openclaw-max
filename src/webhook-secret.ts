@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 
 import { readSecretFile, type ResolvedMaxAccount } from './accounts.js';
-import type { MaxStateStore } from './state.js';
+import { MaxStateStore } from './state.js';
 
 /** MAX secret format (SubscriptionRequestBody.secret): 5–256 of [A-Za-z0-9_-]. */
 const MAX_WEBHOOK_SECRET_PATTERN = /^[\w-]{5,256}$/;
@@ -41,19 +41,20 @@ export async function resolveMaxWebhookSecret(
     return validate(fromFile, 'webhookSecretFile');
   }
 
-  const stored = state?.webhookSecret;
-  if (stored && MAX_WEBHOOK_SECRET_PATTERN.test(stored)) return stored;
-
-  if (!allowGenerate)
+  state ??= new MaxStateStore(account.accountId);
+  const { webhookSecret: stored } = await state.load();
+  const known = typeof stored === 'string' && MAX_WEBHOOK_SECRET_PATTERN.test(stored);
+  if (!known && !allowGenerate)
     throw new Error(
       'MAX existing webhook has no known local secret; verify the subscription manually',
     );
-  const generated = generateWebhookSecret();
-  if (state) {
-    state.setWebhookSecret(generated);
-    await state.flush();
+  const secret = known ? stored : generateWebhookSecret();
+  try {
+    await state.ensureWebhookSecret(secret);
+  } catch {
+    throw new Error('MAX cannot persist or verify webhook secret; check the state directory');
   }
-  return generated;
+  return secret;
 }
 
 /** MAX webhook secret: 5–256 chars of [A-Za-z0-9-]. */

@@ -97,10 +97,20 @@ export class MaxStateStore {
     return this.state.webhookSecret;
   }
 
-  setWebhookSecret(secret: string): void {
-    if (this.state.webhookSecret === secret) return;
-    this.state.webhookSecret = secret;
-    this.scheduleFlush();
+  /** Unlike marker/chat flushes this must succeed before POST. Never publish a
+   * candidate to other writes or a restarted monitor until it reads back. */
+  ensureWebhookSecret(secret: string): Promise<void> {
+    const saved = this.flushing.then(async () => {
+      if (this.state.webhookSecret !== secret) {
+        await saveMaxAccountState(this.accountId, { ...this.state, webhookSecret: secret });
+      }
+      if ((await loadMaxAccountState(this.accountId)).webhookSecret !== secret) {
+        throw new Error('MAX webhook secret not confirmed on disk');
+      }
+      this.state.webhookSecret = secret;
+    });
+    this.flushing = saved.catch((err) => this.onError?.(err));
+    return saved;
   }
 
   get chats(): Record<string, MaxChatRegistryEntry> {

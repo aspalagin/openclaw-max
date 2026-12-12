@@ -42,13 +42,11 @@ describe('dev.max.ru documentation deltas from schema 0.0.34', () => {
     );
   }
   it('does not reissue a POST after a 403, even with retry budget left', async () => {
-    const response = vi
-      .fn()
-      .mockResolvedValue(
-        new Response(JSON.stringify({ code: 'chat.denied', message: 'not allowed' }), {
-          status: 403,
-        }),
-      );
+    const response = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ code: 'chat.denied', message: 'not allowed' }), {
+        status: 403,
+      }),
+    );
     vi.stubGlobal('fetch', response);
     try {
       const api = new MaxApi({ token: 'test-only', retryAttempts: 3 });
