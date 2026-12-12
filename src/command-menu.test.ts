@@ -196,33 +196,49 @@ describe('command argument menus', () => {
     expect(labels).toContain('default');
   });
 
-  it.runIf('resolveCommandAuthorizationAsync' in commandSdk)(
-    'awaits modern SDK methods without calling their legacy alternatives',
-    async () => {
-      runtime = makeRuntime({ thinkingLevel: 'high' });
-      runtime.core.channel.session.readSessionUpdatedAtAsync.mockResolvedValue(1790000000000);
-      setMaxRuntime(runtime.core as never);
+  it('uses the installed command API, preferring async over legacy', async () => {
+    runtime = makeRuntime({ thinkingLevel: 'high' });
+    runtime.core.channel.session.readSessionUpdatedAtAsync.mockResolvedValue(1790000000000);
+    setMaxRuntime(runtime.core as never);
 
-      await dispatchUpdate(typed('/think'), makeOpts() as never);
+    await dispatchUpdate(typed('/think'), makeOpts() as never);
 
-      expect(lastMenu().text).toContain('Current thinking level: high.');
-      expect(runtime.getSessionEntry).not.toHaveBeenCalled();
-      expect(runtime.core.channel.session.readSessionUpdatedAt).not.toHaveBeenCalled();
-      expect(runtime.core.channel.reply.formatAgentEnvelope).toHaveBeenCalledWith(
-        expect.objectContaining({ previousTimestamp: 1790000000000 }),
-      );
-      expect(commandSdk.resolveCommandAuthorization).not.toHaveBeenCalled();
-      expect(commandSdk.resolveStoredModelOverride).not.toHaveBeenCalled();
-      expect(commandSdk.resolveCommandArgMenu).not.toHaveBeenCalled();
-      for (const name of [
-        'resolveCommandAuthorizationAsync',
-        'resolveStoredModelOverrideAsync',
-        'resolveCommandArgMenuAsync',
-      ]) {
+    expect(lastMenu().text).toContain('Current thinking level: high.');
+    expect(runtime.getSessionEntry).not.toHaveBeenCalled();
+    expect(runtime.core.channel.session.readSessionUpdatedAt).not.toHaveBeenCalled();
+    expect(runtime.core.channel.reply.formatAgentEnvelope).toHaveBeenCalledWith(
+      expect.objectContaining({ previousTimestamp: 1790000000000 }),
+    );
+    for (const name of [
+      'resolveCommandAuthorization',
+      'resolveStoredModelOverride',
+      'resolveCommandArgMenu',
+    ]) {
+      const modern = name + 'Async';
+      if (modern in commandSdk) {
+        expect(Reflect.get(commandSdk, modern)).toHaveBeenCalled();
+        if (name in commandSdk) expect(Reflect.get(commandSdk, name)).not.toHaveBeenCalled();
+      } else {
         expect(Reflect.get(commandSdk, name)).toHaveBeenCalled();
       }
-    },
-  );
+    }
+  });
+
+  it('opens the menu without either legacy runtime reader', async () => {
+    runtime = makeRuntime({ thinkingLevel: 'high' });
+    Reflect.deleteProperty(runtime.core.agent.session, 'getSessionEntry');
+    Reflect.deleteProperty(runtime.core.channel.session, 'readSessionUpdatedAt');
+    setMaxRuntime(runtime.core as never);
+
+    await dispatchUpdate(typed('/think'), makeOpts() as never);
+
+    expect(lastMenu().text).toContain('Current thinking level: high.');
+    expect(runtime.getSessionEntryAsync).toHaveBeenCalledWith({
+      agentId: 'main',
+      sessionKey: 'agent:main:max:direct:1001',
+    });
+    expect(runtime.core.channel.session.readSessionUpdatedAtAsync).toHaveBeenCalled();
+  });
 
   it('keeps session reads working on a runtime without async methods', async () => {
     runtime = makeRuntime({ thinkingLevel: 'high' });

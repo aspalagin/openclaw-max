@@ -25,6 +25,7 @@ import {
 } from 'openclaw/plugin-sdk/channel-outbound';
 
 import type { ResolvedMaxAccount } from './accounts.js';
+import { createMaxVerboseVisibility } from './sdk-compat.js';
 import { deleteMaxMessage, editMaxMessage, resolveMaxSendFlags, sendMaxMessage } from './send.js';
 
 /** One send or edit per second for the status message. */
@@ -46,10 +47,9 @@ type ProgressDraftLine = NonNullable<ReturnType<typeof buildChannelProgressDraft
 type MaxCompositorParams = CompositorParams & { toolIcons?: boolean };
 
 /** Progress callbacks of the reply dispatch (GetReplyOptions subset). */
-export interface MaxProgressReplyOptions {
+export type MaxProgressReplyOptions = ReturnType<typeof createMaxVerboseVisibility>['callbacks'] & {
   suppressDefaultToolProgressMessages: true;
   preserveProgressCallbackStartOrder: true;
-  onVerboseProgressVisibility: (isActive: () => boolean) => void;
   onToolStart: (payload: Parameters<Compositor['pushToolEvent']>[0]) => Promise<boolean>;
   onItemEvent: (payload: Parameters<Compositor['pushItemEvent']>[0]) => Promise<boolean>;
   onPlanUpdate: (payload: {
@@ -59,8 +59,8 @@ export interface MaxProgressReplyOptions {
     steps?: Parameters<Compositor['pushPlanProgress']>[0];
   }) => Promise<boolean>;
   onApprovalEvent: (payload: Parameters<Compositor['pushApprovalEvent']>[0]) => Promise<boolean>;
-  onAssistantMessageStart: () => boolean;
-}
+  onAssistantMessageStart: () => Promise<boolean>;
+};
 
 export interface MaxProgressDraft {
   readonly replyOptions: MaxProgressReplyOptions;
@@ -143,7 +143,7 @@ export function createMaxProgressDraft(params: {
   const { account, chatId, log, statusSink } = params;
   let messageId: string | undefined;
   let stopped = false;
-  let verboseActive: () => boolean = () => false;
+  const verbose = createMaxVerboseVisibility();
 
   const sendOrEdit = async (text: string): Promise<boolean> => {
     const body =
@@ -241,17 +241,29 @@ export function createMaxProgressDraft(params: {
   };
   const compositor = createChannelProgressDraftCompositor(compositorParams);
 
-  /** Progress may change until the final answer starts; verbose mode owns it otherwise. */
-  const canPush = () => !stopped && !lifecycle.finalStarted && !verboseActive();
-  const push = async (event: () => Promise<boolean>): Promise<boolean> => {
-    if (!canPush()) return false;
-    try {
-      return await event();
-    } catch (err) {
-      stopOnError(err);
-      return false;
-    }
+  // Core preserves callback *start* order, not the order of awaited visibility
+  // reads. Keep compositor mutations in source order and let finals bypass
+  // slow reads. A pending read must not restart progress after final or close.
+  const ended = () => stopped || lifecycle.finalStarted;
+  let pending = Promise.resolve(false);
+  const enqueue = (event: () => boolean | Promise<boolean>): Promise<boolean> => {
+    if (ended()) return Promise.resolve(false);
+    pending = pending.then(async () => {
+      if (ended()) return false;
+      try {
+        return await event();
+      } catch (err) {
+        stopOnError(err);
+        return false;
+      }
+    });
+    return pending;
   };
+  const push = (event: () => Promise<boolean>) =>
+    enqueue(async () => {
+      if ((await verbose.isActive()) || ended()) return false;
+      return event();
+    });
 
   return {
     get messageId() {
@@ -260,9 +272,7 @@ export function createMaxProgressDraft(params: {
     replyOptions: {
       suppressDefaultToolProgressMessages: true,
       preserveProgressCallbackStartOrder: true,
-      onVerboseProgressVisibility: (isActive) => {
-        verboseActive = isActive;
-      },
+      ...verbose.callbacks,
       onToolStart: (payload) => push(() => compositor.pushToolEvent(payload)),
       onItemEvent: (payload) => push(() => compositor.pushItemEvent(payload)),
       onPlanUpdate: (payload) =>
@@ -275,10 +285,11 @@ export function createMaxProgressDraft(params: {
             )
           : Promise.resolve(false),
       onApprovalEvent: (payload) => push(() => compositor.pushApprovalEvent(payload)),
-      onAssistantMessageStart: () => {
-        compositor.beginAssistantMessage();
-        return false;
-      },
+      onAssistantMessageStart: () =>
+        enqueue(() => {
+          compositor.beginAssistantMessage();
+          return false;
+        }),
     },
     deliverFinal: async ({ isError, send }) => {
       await lifecycle.deliver({
@@ -292,6 +303,7 @@ export function createMaxProgressDraft(params: {
       });
     },
     close: async (options) => {
+      stopped = true;
       compositor.cancel();
       await lifecycle.cleanup({ failed: options?.failed === true });
       await stopUpdates();
