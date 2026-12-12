@@ -128,6 +128,9 @@ export class MaxTransport {
     const delivery =
       method === 'POST' &&
       (path === '/messages' || path === '/answers' || path.endsWith('/comments'));
+    // A 307/308 can replay a mutation inside fetch, even with a single attempt.
+    const subscriptionMutation =
+      path === '/subscriptions' && (method === 'POST' || method === 'DELETE');
     externalSignal?.throwIfAborted();
     if (delivery && this.dispatch?.onPlatformSendDispatch)
       await this.dispatch.onPlatformSendDispatch();
@@ -153,7 +156,7 @@ export class MaxTransport {
         url,
         {
           method,
-          ...(delivery ? { redirect: 'error' } : {}),
+          ...(delivery || subscriptionMutation ? { redirect: 'error' } : {}),
           headers: {
             Authorization: this.token,
             ...(body ? { 'Content-Type': 'application/json' } : {}),
