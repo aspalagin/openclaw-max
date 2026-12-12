@@ -300,7 +300,9 @@ describe('channel comments', () => {
           );
         },
       );
-      await runWithMaxTurnAdoption(vi.fn(), () => dispatchUpdate(comment(), opts as never));
+      await runWithMaxTurnAdoption(vi.fn<() => Promise<void>>(), () =>
+        dispatchUpdate(comment(), opts as never),
+      );
       const requests = vi.mocked(global.fetch).mock.calls;
       expect(requests).toHaveLength(1);
       const [url, init] = requests[0];

@@ -201,14 +201,17 @@ export class MaxTransport {
     path: string,
     params?: Record<string, string | number | boolean | undefined | null>,
     body?: unknown,
-    opts: RequestOptions = {},
+    options: RequestOptions = {},
   ): Promise<T> {
-    if (this.dispatch?.signal) {
-      const signal = opts.signal
-        ? AbortSignal.any([opts.signal, this.dispatch.signal])
-        : this.dispatch.signal;
-      opts = { ...opts, signal };
-    }
+    const dispatchSignal = this.dispatch?.signal;
+    const opts = dispatchSignal
+      ? {
+          ...options,
+          signal: options.signal
+            ? AbortSignal.any([options.signal, dispatchSignal])
+            : dispatchSignal,
+        }
+      : options;
     const attempt = () => {
       const network = this.network();
       // Appended, not resolved: a base URL may carry a path prefix.
