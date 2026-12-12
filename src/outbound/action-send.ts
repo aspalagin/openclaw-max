@@ -118,6 +118,7 @@ export async function handleSendAction(
       const result = await sendMaxMediaSources(to, text, sources, {
         ...opts,
         format: 'markdown',
+        buttons,
         mediaMaxBytes,
         localMedia: resolveMaxLocalMedia(cfg, ctx, ctx.agentId),
         asVoice: readAsVoiceParam(params),

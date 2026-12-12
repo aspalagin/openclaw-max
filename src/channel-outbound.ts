@@ -25,7 +25,7 @@ import {
   renderMaxPresentation,
 } from './presentation.js';
 import { getMaxRuntime, loadMaxConfig } from './runtime.js';
-import { pinMaxMessage, sendMaxMediaGroup, sendMaxMediaMessage, sendMaxMessage } from './send.js';
+import { pinMaxMessage, sendMaxMediaGroup, sendMaxMediaMessage } from './send.js';
 
 type MaxChannelPlugin = ChannelPlugin<ResolvedMaxAccount>;
 
@@ -186,14 +186,16 @@ async function deliverSingle(ctx: TextContext, mediaUrl?: string) {
     ...flags,
   };
   return withReceipts(ctx, async (confirmed) => {
-    const result = mediaUrl
-      ? await sendMaxMediaMessage(to, text, mediaUrl, {
-          ...opts,
-          mediaMaxBytes: maxMediaBytes(account),
-          localMedia: resolveMaxLocalMedia(cfg, ctx),
-          asVoice: ctx.audioAsVoice === true,
-        })
-      : await sendMaxMessage(to, text, opts);
+    if (!mediaUrl) {
+      await sendMaxTextParts(cfg, account, to, text, opts, (sent) => confirmed(sent.messageId));
+      return;
+    }
+    const result = await sendMaxMediaMessage(to, text, mediaUrl, {
+      ...opts,
+      mediaMaxBytes: maxMediaBytes(account),
+      localMedia: resolveMaxLocalMedia(cfg, ctx),
+      asVoice: ctx.audioAsVoice === true,
+    });
     await confirmed(result.messageId);
   });
 }

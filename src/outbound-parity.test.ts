@@ -116,6 +116,22 @@ describe('MAX outbound parity', () => {
     });
   });
 
+  it('chunks an unprepared sendText like sendPayload, recording each receipt in order', async () => {
+    const text = 'abcdefgh1234';
+    const sent = vi.mocked(MaxApi.prototype.sendMessage);
+    const onDeliveryResult = vi.fn();
+    await maxOutboundAdapter.sendText!({ cfg, to, text, onDeliveryResult } as never);
+    const first = sent.mock.calls.slice();
+    expect(first).toHaveLength(2);
+    expect(onDeliveryResult).toHaveBeenCalledTimes(2);
+    expect(onDeliveryResult.mock.invocationCallOrder[0]).toBeLessThan(
+      sent.mock.invocationCallOrder[1],
+    );
+    sent.mockClear();
+    await direct(text);
+    expect(sent.mock.calls).toEqual(first);
+  });
+
   it('renders direct tool and core presentations to identical MAX messages', async () => {
     const presentation = { blocks: [{ type: 'buttons', buttons: [{ label: 'Go', value: 'go' }] }] };
     const sent = vi.mocked(MaxApi.prototype.sendMessage);
@@ -134,11 +150,14 @@ describe('MAX outbound parity', () => {
       return { messageIds: ['mid.album'] };
     });
     const attachments = mediaUrls.map((media) => ({ media }));
-    await act({ message: '', attachments, asVoice: 'true' });
-    await act({ attachments, audioAsVoice: true }, 'sendAttachment');
-    await direct('', { mediaUrls, audioAsVoice: true });
+    await act({ message: '', attachments, buttons, asVoice: 'true' });
+    await act({ attachments, buttons, audioAsVoice: true }, 'sendAttachment');
+    await direct('', { mediaUrls, channelData: { max: { buttons } }, audioAsVoice: true });
     await reply({ mediaUrls, audioAsVoice: true });
     expect(albums).toHaveBeenCalledTimes(4);
+    for (const call of albums.mock.calls.slice(0, 3)) {
+      expect(call[3]?.buttons).toMatchObject(buttons);
+    }
     for (const [, caption, sources, opts] of albums.mock.calls) {
       expect(caption).toBe('');
       expect(sources).toEqual(mediaUrls);
