@@ -13,9 +13,13 @@ import { readSecretFile, type ResolvedMaxAccount } from './accounts.js';
 import type { MaxApi, MaxUpdate } from './api.js';
 import { dispatchUpdate } from './dispatch.js';
 import type { MaxMonitorOptions, MaxStatusPatch } from './monitor-types.js';
-import type { MaxStateStore } from './state.js';
+import { MaxStateStore } from './state.js';
 import { checkMaxPeers, readMaxWebhook } from './subscription-guard.js';
-import { createMaxSubscription, type MaxSubscriptionOwner } from './subscription-owner.js';
+import {
+  createMaxSubscription,
+  type MaxSubscriptionOwner,
+  verifyMaxSubscriptionOwner,
+} from './subscription-owner.js';
 import { type MaxUpdateJournal, openMaxUpdateJournal } from './update-journal.js';
 import {
   maxUpdateDedupeKey,
@@ -64,23 +68,30 @@ export async function resolveMaxWebhookSecret(
     return validate(fromFile, 'webhookSecretFile');
   }
 
-  const stored = state?.webhookSecret;
-  if (stored && MAX_WEBHOOK_SECRET_PATTERN.test(stored)) return stored;
-
-  if (!allowGenerate)
+  state ??= new MaxStateStore(account.accountId);
+  const { webhookSecret: stored } = await state.load();
+  const known = typeof stored === 'string' && MAX_WEBHOOK_SECRET_PATTERN.test(stored);
+  if (!known && !allowGenerate)
     throw new Error(
       'MAX existing webhook has no known local secret; verify the subscription manually',
     );
-  const generated = generateWebhookSecret();
-  if (state) {
-    state.setWebhookSecret(generated);
-    await state.flush();
+  const secret = known ? stored : generateWebhookSecret();
+  try {
+    await state.ensureWebhookSecret(secret);
+  } catch {
+    throw new Error('MAX cannot persist or verify webhook secret; check the state directory');
   }
-  return generated;
+  return secret;
 }
 
 /** How often webhook mode re-checks that MAX still holds our subscription. */
 export const MAX_SUBSCRIPTION_CHECK_INTERVAL_MS = 12 * 60 * 1000;
+
+async function readVerifiedWebhook(owner: MaxSubscriptionOwner & { api: MaxApi }) {
+  const item = await readMaxWebhook(owner.api, owner.webhookUrl);
+  if (item) await verifyMaxSubscriptionOwner(owner, item, true);
+  return item;
+}
 
 /** A tick may restore a dropped subscription, never replace another one. Drain
  * in-flight writes before releasing the account's exclusive consumer lease. */
@@ -93,15 +104,15 @@ export function startMaxSubscriptionWatch(
     checkPeers?: () => Promise<void>;
   },
 ): () => Promise<void> {
-  const { api, accountId, webhookUrl, abortSignal, log } = params;
+  const { accountId, abortSignal, log } = params;
   let pending: Promise<void> | undefined;
   let stopped = false;
   const check = async (): Promise<void> => {
     try {
-      if (await readMaxWebhook(api, webhookUrl)) return;
+      if (await readVerifiedWebhook(params)) return;
       if (stopped) return;
       await params.checkPeers?.();
-      if (stopped || (await readMaxWebhook(api, webhookUrl))) return;
+      if (stopped || (await readVerifiedWebhook(params))) return;
       if (stopped) return;
     } catch (err) {
       log?.warn(`[${accountId}] MAX subscription check failed: ${String(err)}`);
@@ -155,6 +166,8 @@ export async function startMaxWebhook(
     secret: webhookSecret,
     log,
   };
+  // Reject conflicts before exposing a route, even while recovering the queue.
+  if (existing) await verifyMaxSubscriptionOwner(subscription, existing, true);
   log?.info(`[${account.accountId}] MAX webhook mode`);
 
   // Like Telegram webhook mode: no transport-activity timestamp, so the health
@@ -238,12 +251,11 @@ export async function startMaxWebhook(
     });
     // A previous plugin version may have set up this exact webhook. Resume
     // with its known secret, without claiming or overwriting its subscription.
-    if (!existing) {
-      if (await readMaxWebhook(api, webhookUrl))
-        throw new Error('MAX subscription changed during startup');
-      if (abortSignal.aborted) return;
-      await createMaxSubscription(subscription);
-    }
+    const current = await readVerifiedWebhook(subscription);
+    if (existing?.time !== current?.time)
+      throw new Error('MAX subscription changed during startup');
+    if (abortSignal.aborted) return;
+    if (!current) await createMaxSubscription(subscription);
     if (abortSignal.aborted) return;
     await registerCommands();
     if (abortSignal.aborted) return;
@@ -253,7 +265,11 @@ export async function startMaxWebhook(
     stopWatch = startMaxSubscriptionWatch({
       ...subscription,
       abortSignal,
-      checkPeers: () => checkMaxPeers(opts, webhookUrl),
+      checkPeers: async () => {
+        await checkMaxPeers(opts, webhookUrl);
+        if ((await resolveMaxWebhookSecret(account, opts.state, false)) !== webhookSecret)
+          throw new Error('MAX webhook secret changed; restart before re-subscribing');
+      },
     });
 
     // Runs until abort; every dispatch starts here, under the account task.

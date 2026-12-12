@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import type { OpenClawConfig } from 'openclaw/plugin-sdk/core';
@@ -7,7 +9,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MaxAccountConfig } from './accounts.js';
 import { MaxApi } from './api.js';
 import { withMaxConsumerLease } from './consumer-lease.js';
-import { type MaxMonitorOptions, startMaxPolling } from './monitor.js';
+import { MAX_WEBHOOK_UPDATE_TYPES, type MaxMonitorOptions, startMaxPolling } from './monitor.js';
+import { loadMaxAccountState, resolveMaxStatePath } from './state.js';
+import { startMaxSubscriptionWatch } from './webhook-runner.js';
 
 const url = 'https://receiver.example/hook';
 const webhook = { webhookUrl: url, webhookSecret: 'local-secret' };
@@ -141,11 +145,126 @@ describe('MAX startup preflight', () => {
     }
   });
 
+  it('resumes only the account, secret and subscription bound to a saved receipt', async () => {
+    const botId = 781251;
+    const first = monitor(webhook, botId);
+    first.api.setMyCommands.mockImplementation(() => first.controller.abort());
+    await startMaxPolling(first.opts);
+    expect(first.api.subscribe).toHaveBeenCalledOnce();
+
+    const restart = monitor(webhook, botId);
+    restart.api.getSubscriptions.mockResolvedValue({ subscriptions: [registered] });
+    restart.api.setMyCommands.mockImplementation(() => restart.controller.abort());
+    await startMaxPolling(restart.opts);
+    expect(restart.api.setMyCommands).toHaveBeenCalledOnce();
+    expect(restart.api.subscribe).not.toHaveBeenCalled();
+
+    for (const [accountId, webhookSecret, time] of [
+      ['other', webhook.webhookSecret, registered.time],
+      ['guard', 'rotated-secret', registered.time],
+      ['guard', webhook.webhookSecret, registered.time + 1],
+    ] as const) {
+      const test = monitor({ ...webhook, webhookSecret }, botId);
+      test.opts.account.accountId = accountId;
+      test.api.getSubscriptions.mockResolvedValue({ subscriptions: [{ url, time }] });
+      await expect(startMaxPolling(test.opts)).rejects.toThrow(/ownership/);
+      expect(test.opts.registerWebhookRoute).not.toHaveBeenCalled();
+      test.expectNoChanges();
+    }
+
+    await writeFile(join(dirname(resolveMaxStatePath('guard')), 'subscription-781251.json'), '{');
+    const corrupt = monitor(webhook, botId);
+    corrupt.api.getSubscriptions.mockResolvedValue({ subscriptions: [registered] });
+    await expect(startMaxPolling(corrupt.opts)).rejects.toThrow(/receipt/);
+    corrupt.expectNoChanges();
+  });
+
+  it('requires an exact, unordered match for an explicit update_types filter', async () => {
+    const test = monitor();
+    const types = MAX_WEBHOOK_UPDATE_TYPES;
+    const duplicate = [...types.slice(1), types[1]];
+    for (const update_types of [[], types.slice(1), [...types, 'extra'], duplicate]) {
+      test.api.getSubscriptions.mockResolvedValue({
+        subscriptions: [{ ...registered, update_types }],
+      });
+      await expect(startMaxPolling(test.opts)).rejects.toThrow(/update_types/);
+    }
+    test.expectNoChanges();
+    test.api.getSubscriptions.mockResolvedValue({
+      subscriptions: [{ ...registered, update_types: [...types].reverse() }],
+    });
+    test.api.setMyCommands.mockImplementation(() => test.controller.abort());
+    await startMaxPolling(test.opts);
+    expect(test.api.setMyCommands).toHaveBeenCalledOnce();
+    expect(test.api.subscribe).not.toHaveBeenCalled();
+  });
+
+  it('warns without repairing an incompatible update_types filter on a watch tick', async () => {
+    const test = monitor();
+    test.api.getSubscriptions.mockResolvedValue({
+      subscriptions: [{ ...registered, update_types: ['message_created'] }],
+    });
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    vi.useFakeTimers();
+    const stop = startMaxSubscriptionWatch({
+      api: test.opts.api,
+      accountId: 'guard',
+      botUserId: 781252,
+      webhookUrl: url,
+      secret: webhook.webhookSecret,
+      abortSignal: test.controller.signal,
+      intervalMs: 100,
+      log,
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+    } finally {
+      await stop();
+      vi.useRealTimers();
+    }
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('update_types'));
+    test.expectNoChanges();
+  });
+
   it('does not invent a secret for an unknown existing subscription', async () => {
     const test = monitor({ webhookUrl: url });
     test.api.getSubscriptions.mockResolvedValue({ subscriptions: [registered] });
     await expect(startMaxPolling(test.opts)).rejects.toThrow(/secret/);
     test.expectNoChanges();
+  });
+
+  it('does not POST or cache an auto-secret when the state write fails', async () => {
+    const test = monitor({ webhookUrl: url });
+    test.opts.account.accountId = 'failed-write';
+    // A directory in place of the file also blocks atomic renames when running as root.
+    await mkdir(resolveMaxStatePath('failed-write'), { recursive: true });
+    await expect(startMaxPolling(test.opts)).rejects.toThrow(/persist.*secret/);
+    expect(test.opts.state?.webhookSecret).toBeUndefined();
+    test.api.getSubscriptions.mockResolvedValue({ subscriptions: [registered] });
+    await expect(startMaxPolling(test.opts)).rejects.toThrow(/no known local secret/);
+    test.expectNoChanges();
+  });
+
+  it('persists before POST and rejects a cached secret no longer on disk on restart', async () => {
+    const accountId = 'auto-secret';
+    const first = monitor({ webhookUrl: url }, 781253);
+    first.opts.account.accountId = accountId;
+    first.api.subscribe.mockImplementationOnce(async ({ secret }) => {
+      expect((await loadMaxAccountState(accountId)).webhookSecret === secret).toBe(true);
+      first.api.getSubscriptions.mockResolvedValue({ subscriptions: [registered] });
+      return { success: true };
+    });
+    first.api.setMyCommands.mockImplementation(() => first.controller.abort());
+    await startMaxPolling(first.opts);
+    expect(first.api.subscribe).toHaveBeenCalledOnce();
+
+    await unlink(resolveMaxStatePath(accountId));
+    const restart = monitor({ webhookUrl: url }, 781253);
+    restart.opts.account.accountId = accountId;
+    restart.opts.state = first.opts.state;
+    restart.api.getSubscriptions.mockResolvedValue({ subscriptions: [registered] });
+    await expect(startMaxPolling(restart.opts)).rejects.toThrow(/verify webhook secret/);
+    restart.expectNoChanges();
   });
 
   it.each([
