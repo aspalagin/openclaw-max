@@ -10,10 +10,12 @@ import type { ChannelLogSink } from 'openclaw/plugin-sdk/channel-contract';
 import { channelReadyPatch } from 'openclaw/plugin-sdk/gateway-runtime';
 
 import { readSecretFile, type ResolvedMaxAccount } from './accounts.js';
-import type { MaxApi, MaxSubscription, MaxUpdate } from './api.js';
+import type { MaxApi, MaxUpdate } from './api.js';
 import { dispatchUpdate } from './dispatch.js';
 import type { MaxMonitorOptions, MaxStatusPatch } from './monitor-types.js';
 import type { MaxStateStore } from './state.js';
+import { checkMaxPeers, readMaxWebhook } from './subscription-guard.js';
+import { createMaxSubscription, type MaxSubscriptionOwner } from './subscription-owner.js';
 import { type MaxUpdateJournal, openMaxUpdateJournal } from './update-journal.js';
 import {
   maxUpdateDedupeKey,
@@ -21,7 +23,6 @@ import {
   registerMaxWebhookRoute,
   registerMaxWebhookTarget,
   resolveMaxWebhookPath,
-  subscribeMaxWebhook,
 } from './webhook.js';
 import { createMaxWebhookUpdateQueue, resolveMaxEventMaxAgeMs } from './webhook-queue.js';
 
@@ -38,6 +39,7 @@ const MAX_WEBHOOK_SECRET_PATTERN = /^[\w-]{5,256}$/;
 export async function resolveMaxWebhookSecret(
   account: ResolvedMaxAccount,
   state?: MaxStateStore,
+  allowGenerate = true,
 ): Promise<string> {
   const validate = (secret: string, source: string): string => {
     if (!MAX_WEBHOOK_SECRET_PATTERN.test(secret)) {
@@ -65,6 +67,10 @@ export async function resolveMaxWebhookSecret(
   const stored = state?.webhookSecret;
   if (stored && MAX_WEBHOOK_SECRET_PATTERN.test(stored)) return stored;
 
+  if (!allowGenerate)
+    throw new Error(
+      'MAX existing webhook has no known local secret; verify the subscription manually',
+    );
   const generated = generateWebhookSecret();
   if (state) {
     state.setWebhookSecret(generated);
@@ -73,123 +79,83 @@ export async function resolveMaxWebhookSecret(
   return generated;
 }
 
-/**
- * Make the MAX side point at exactly one URL: drop this bot's subscriptions to
- * other URLs, then (re)subscribe ours. POST is repeated on every start so the
- * secret and update_types always match the running config.
- * @internal exported for testing.
- */
-export async function syncMaxWebhookSubscription(params: {
-  api: MaxApi;
-  accountId: string;
-  webhookUrl: string;
-  secret: string;
-  log?: ChannelLogSink;
-}): Promise<void> {
-  const { api, accountId, webhookUrl, secret, log } = params;
-  let existing: MaxSubscription[] = [];
-  try {
-    existing = (await api.getSubscriptions()).subscriptions ?? [];
-  } catch (err) {
-    log?.warn(`[${accountId}] MAX subscriptions check failed, subscribing anyway: ${String(err)}`);
-  }
-  for (const subscription of existing) {
-    if (subscription.url === webhookUrl) continue;
-    log?.warn(
-      `[${accountId}] MAX webhook: removing subscription to another URL ${subscription.url}`,
-    );
-    await api.unsubscribe(subscription.url);
-  }
-  await subscribeMaxWebhook({
-    api,
-    webhookUrl,
-    secret,
-  });
-}
-
 /** How often webhook mode re-checks that MAX still holds our subscription. */
 export const MAX_SUBSCRIPTION_CHECK_INTERVAL_MS = 12 * 60 * 1000;
 
-/**
- * MAX drops a subscription after 8 hours of failed deliveries (tunnel or
- * gateway outage), and then nothing arrives until the next restart. Re-check
- * periodically and re-subscribe when our URL is gone. Network/API errors on
- * the check are only logged; the next tick tries again.
- * Returns a stop function; the timer is also cleared when abortSignal fires.
- * @internal exported for testing.
- */
-export function startMaxSubscriptionWatch(params: {
-  api: MaxApi;
-  accountId: string;
-  webhookUrl: string;
-  secret: string;
-  abortSignal: AbortSignal;
-  log?: ChannelLogSink;
-  intervalMs?: number;
-}): () => void {
-  const { api, accountId, webhookUrl, secret, abortSignal, log } = params;
-  let running = false;
-
+/** A tick may restore a dropped subscription, never replace another one. Drain
+ * in-flight writes before releasing the account's exclusive consumer lease. */
+export function startMaxSubscriptionWatch(
+  params: MaxSubscriptionOwner & {
+    api: MaxApi;
+    abortSignal: AbortSignal;
+    log?: ChannelLogSink;
+    intervalMs?: number;
+    checkPeers?: () => Promise<void>;
+  },
+): () => Promise<void> {
+  const { api, accountId, webhookUrl, abortSignal, log } = params;
+  let pending: Promise<void> | undefined;
+  let stopped = false;
   const check = async (): Promise<void> => {
-    if (running || abortSignal.aborted) return;
-    running = true;
     try {
-      let subscriptions: MaxSubscription[];
-      try {
-        subscriptions = (await api.getSubscriptions()).subscriptions ?? [];
-      } catch (err) {
-        log?.warn(`[${accountId}] MAX subscription check failed: ${String(err)}`);
-        return;
-      }
-      if (abortSignal.aborted || subscriptions.some((s) => s.url === webhookUrl)) return;
-      log?.warn(
-        `[${accountId}] MAX webhook subscription to ${webhookUrl} is gone (MAX unsubscribes after 8 h of failed deliveries); re-subscribing`,
-      );
-      try {
-        await subscribeMaxWebhook({
-          api,
-          webhookUrl,
-          secret,
-        });
-        log?.info(`[${accountId}] MAX webhook re-subscribed: ${webhookUrl}`);
-      } catch (err) {
-        log?.error(`[${accountId}] MAX webhook re-subscribe failed: ${String(err)}`);
-      }
-    } finally {
-      running = false;
+      if (await readMaxWebhook(api, webhookUrl)) return;
+      if (stopped) return;
+      await params.checkPeers?.();
+      if (stopped || (await readMaxWebhook(api, webhookUrl))) return;
+      if (stopped) return;
+    } catch (err) {
+      log?.warn(`[${accountId}] MAX subscription check failed: ${String(err)}`);
+      return;
+    }
+    log?.warn(`[${accountId}] MAX webhook subscription is gone; re-subscribing`);
+    try {
+      await createMaxSubscription(params);
+      log?.info(`[${accountId}] MAX webhook re-subscribed`);
+    } catch (err) {
+      log?.error(`[${accountId}] MAX webhook re-subscribe failed: ${String(err)}`);
     }
   };
-
-  const timer = setInterval(
-    () => void check(),
-    params.intervalMs ?? MAX_SUBSCRIPTION_CHECK_INTERVAL_MS,
-  );
+  const timer = setInterval(() => {
+    if (!stopped && !pending)
+      pending = check().finally(() => {
+        pending = undefined;
+      });
+  }, params.intervalMs ?? MAX_SUBSCRIPTION_CHECK_INTERVAL_MS);
   timer.unref?.();
   const stop = (): void => {
+    stopped = true;
     clearInterval(timer);
     abortSignal.removeEventListener('abort', stop);
   };
-  abortSignal.addEventListener('abort', stop, { once: true });
-  return stop;
+  if (abortSignal.aborted) stop();
+  else abortSignal.addEventListener('abort', stop, { once: true });
+  return async () => {
+    stop();
+    await pending;
+  };
 }
 
-export async function startMaxWebhook(opts: MaxMonitorOptions): Promise<void> {
+export async function startMaxWebhook(
+  opts: MaxMonitorOptions,
+  botUserId: number,
+  webhookUrl: string,
+  registerCommands: () => Promise<void>,
+): Promise<void> {
   const { api, account, config, abortSignal, log, statusSink } = opts;
-
-  const webhookUrl = account.config.webhookUrl?.trim();
-  if (!webhookUrl) {
-    throw new Error(`MAX transport "webhook" requires webhookUrl (account ${account.accountId})`);
-  }
-  if (!webhookUrl.startsWith('https://')) {
-    log?.warn(
-      `[${account.accountId}] MAX accepts only HTTPS webhook URLs on port 443; got ${webhookUrl}`,
-    );
-  }
-
+  const existing = await readMaxWebhook(api, webhookUrl);
+  if (abortSignal.aborted) return;
   const webhookPath = resolveMaxWebhookPath(account.config.webhookPath, webhookUrl);
-  const webhookSecret = await resolveMaxWebhookSecret(account, opts.state);
+  const webhookSecret = await resolveMaxWebhookSecret(account, opts.state, !existing);
 
-  log?.info(`[${account.accountId}] MAX webhook mode: ${webhookUrl} (path: ${webhookPath})`);
+  const subscription = {
+    api,
+    accountId: account.accountId,
+    botUserId,
+    webhookUrl,
+    secret: webhookSecret,
+    log,
+  };
+  log?.info(`[${account.accountId}] MAX webhook mode`);
 
   // Like Telegram webhook mode: no transport-activity timestamp, so the health
   // policy never flags a quiet (but healthy) webhook as a stale socket.
@@ -230,15 +196,17 @@ export async function startMaxWebhook(opts: MaxMonitorOptions): Promise<void> {
       log?.error(`[${account.accountId}] MAX webhook queue recovery failed: ${String(err)}`);
     }
   }
+  let ready = false;
   const onUpdate = async (update: MaxUpdate): Promise<void> => {
     const at = Date.now();
-    statusSink?.(
-      channelReadyPatch({
-        lastConnectedAt: at,
-        lastEventAt: at,
-        mode: 'webhook',
-      }) as MaxStatusPatch,
-    );
+    if (ready)
+      statusSink?.(
+        channelReadyPatch({
+          lastConnectedAt: at,
+          lastEventAt: at,
+          mode: 'webhook',
+        }) as MaxStatusPatch,
+      );
     const result = await queue.admit(update, maxUpdateDedupeKey(update));
     if (result === 'duplicate') {
       log?.debug?.(`[${account.accountId}] MAX webhook: duplicate ${update.update_type} skipped`);
@@ -255,9 +223,12 @@ export async function startMaxWebhook(opts: MaxMonitorOptions): Promise<void> {
     error: (msg) => log?.error(msg),
   };
 
-  const unregisterTarget = registerMaxWebhookTarget(target);
-  let unregisterRoute: () => void = () => {};
+  let unregisterTarget: (() => void) | undefined;
+  let unregisterRoute: (() => void) | undefined;
+  let stopWatch: (() => Promise<void>) | undefined;
   try {
+    if (abortSignal.aborted) return;
+    unregisterTarget = registerMaxWebhookTarget(target);
     // Route first: MAX may deliver the moment the subscription exists.
     unregisterRoute = registerMaxWebhookRoute({
       path: webhookPath,
@@ -265,55 +236,53 @@ export async function startMaxWebhook(opts: MaxMonitorOptions): Promise<void> {
       log: (msg) => log?.warn(`[${account.accountId}] ${msg}`),
       register: opts.registerWebhookRoute,
     });
-    await syncMaxWebhookSubscription({
-      api,
-      accountId: account.accountId,
-      webhookUrl,
-      secret: webhookSecret,
-      log,
+    // A previous plugin version may have set up this exact webhook. Resume
+    // with its known secret, without claiming or overwriting its subscription.
+    if (!existing) {
+      if (await readMaxWebhook(api, webhookUrl))
+        throw new Error('MAX subscription changed during startup');
+      if (abortSignal.aborted) return;
+      await createMaxSubscription(subscription);
+    }
+    if (abortSignal.aborted) return;
+    await registerCommands();
+    if (abortSignal.aborted) return;
+    log?.info(`[${account.accountId}] MAX webhook subscribed`);
+    ready = true;
+    statusSink?.(channelReadyPatch({ mode: 'webhook' }) as MaxStatusPatch);
+    stopWatch = startMaxSubscriptionWatch({
+      ...subscription,
+      abortSignal,
+      checkPeers: () => checkMaxPeers(opts, webhookUrl),
     });
-    log?.info(`[${account.accountId}] MAX webhook subscribed: ${webhookUrl}`);
+
+    // Runs until abort; every dispatch starts here, under the account task.
+    await queue.consume({
+      dispatch: (update) => dispatchUpdate(update, opts),
+      abortSignal,
+      onError: (err, update) =>
+        log?.error(
+          `[${account.accountId}] Webhook update dispatch failed (${update.update_type}): ${String(err)}`,
+        ),
+      onWarn: (message) => log?.warn(message),
+      onInfo: (message) => log?.info(message),
+    });
   } catch (err) {
-    log?.error(`[${account.accountId}] MAX webhook start failed: ${String(err)}`);
-    unregisterRoute();
-    unregisterTarget();
-    queue.close();
+    log?.error(`[${account.accountId}] MAX webhook failed: ${String(err)}`);
     statusSink?.({ mode: 'webhook', connected: false, lastError: String(err) } as MaxStatusPatch);
     throw err;
+  } finally {
+    // Keep the subscription so MAX can redeliver across a restart.
+    ready = false;
+    queue.close();
+    unregisterTarget?.();
+    try {
+      unregisterRoute?.();
+    } finally {
+      await stopWatch?.();
+    }
+    statusSink?.({ mode: 'webhook', connected: false } as MaxStatusPatch);
   }
-
-  statusSink?.(channelReadyPatch({ mode: 'webhook' }) as MaxStatusPatch);
-
-  const stopSubscriptionWatch = startMaxSubscriptionWatch({
-    api,
-    accountId: account.accountId,
-    webhookUrl,
-    secret: webhookSecret,
-    abortSignal,
-    log,
-  });
-
-  // Runs until abort; every dispatch starts here, under the account task.
-  await queue.consume({
-    dispatch: (update) => dispatchUpdate(update, opts),
-    abortSignal,
-    onError: (err, update) =>
-      log?.error(
-        `[${account.accountId}] Webhook update dispatch failed (${update.update_type}): ${String(err)}`,
-      ),
-    onWarn: (message) => log?.warn(message),
-    onInfo: (message) => log?.info(message),
-  });
-  stopSubscriptionWatch();
-
-  // The subscription is kept on purpose: a restart or config reload must not
-  // lose updates, and MAX retries undelivered ones while the route is back.
-  // To leave webhook mode, switch transport to "polling" (the polling start
-  // removes it) or call DELETE /subscriptions?url=… by hand.
-  unregisterRoute();
-  unregisterTarget();
-  statusSink?.({ mode: 'webhook', connected: false } as MaxStatusPatch);
-  log?.info(`[${account.accountId}] MAX webhook mode stopped (subscription kept)`);
 }
 
 /**

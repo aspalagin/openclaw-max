@@ -650,9 +650,14 @@ describe('webhook mode end to end', () => {
     const seen: Array<{ origin: string; released: boolean } | undefined> = [];
     dispatchCalls.fn = () => seen.push(admission.getStore());
 
+    const subscriptions: Array<{ url: string; time: number }> = [];
     const api = {
-      getSubscriptions: vi.fn().mockResolvedValue({ subscriptions: [] }),
-      subscribe: vi.fn().mockResolvedValue({ success: true }),
+      getMe: vi.fn().mockResolvedValue({ user_id: 781234 }),
+      getSubscriptions: vi.fn().mockImplementation(async () => ({ subscriptions })),
+      subscribe: vi.fn().mockImplementation(async ({ url }) => {
+        subscriptions.push({ url, time: 123 });
+        return { success: true };
+      }),
       unsubscribe: vi.fn(),
       getUpdates: vi.fn(),
     };
@@ -709,9 +714,14 @@ describe('webhook mode end to end', () => {
     const dispatched: unknown[] = [];
     dispatchCalls.fn = (u) => dispatched.push(u);
     const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const subscriptions: Array<{ url: string; time: number }> = [];
     const api = {
-      getSubscriptions: vi.fn().mockResolvedValue({ subscriptions: [] }),
-      subscribe: vi.fn().mockResolvedValue({ success: true }),
+      getMe: vi.fn().mockResolvedValue({ user_id: 781234 }),
+      getSubscriptions: vi.fn().mockImplementation(async () => ({ subscriptions })),
+      subscribe: vi.fn().mockImplementation(async ({ url }) => {
+        subscriptions.push({ url, time: 123 });
+        return { success: true };
+      }),
       unsubscribe: vi.fn(),
     };
     const controller = new AbortController();

@@ -18,7 +18,6 @@ import {
   registerMaxWebhookTarget,
   resolveMaxWebhookPath,
   subscribeMaxWebhook,
-  unsubscribeMaxWebhook,
 } from './webhook.js';
 
 // Other tests replace global.fetch with mocks; the HTTP round trip needs the real one.
@@ -632,7 +631,16 @@ describe('MAX Webhook Handler', () => {
         register: register as never,
       });
 
-      expect(result).toBe(unregister);
+      const releaseSecond = registerMaxWebhookRoute({
+        path: '/max/webhook',
+        accountId: 'other',
+        register: register as never,
+      });
+      result();
+      result();
+      expect(unregister).not.toHaveBeenCalled();
+      releaseSecond();
+      expect(unregister).toHaveBeenCalledTimes(1);
       expect(register).toHaveBeenCalledTimes(1);
       const params = (register.mock.calls[0] as unknown[])[0] as Record<string, unknown>;
       expect(params).toMatchObject({
@@ -749,26 +757,6 @@ describe('MAX Webhook Handler', () => {
       const callBody = JSON.parse((global.fetch as ReturnType<typeof vi.fn>).mock.calls[0][1].body);
       expect(callBody.update_types).toContain('message_created');
       expect(callBody.update_types).toContain('bot_started');
-    });
-  });
-
-  describe('unsubscribeMaxWebhook', () => {
-    it('should call API unsubscribe endpoint', async () => {
-      global.fetch = vi.fn().mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ success: true }),
-      });
-
-      const api = new MaxApi({ token: 'test-token' });
-      await unsubscribeMaxWebhook({
-        api,
-        webhookUrl: 'https://example.com/webhook',
-      });
-
-      expect(global.fetch).toHaveBeenCalledWith(
-        expect.stringContaining('/subscriptions'),
-        expect.objectContaining({ method: 'DELETE' }),
-      );
     });
   });
 });
