@@ -209,6 +209,8 @@ export const maxGatewayAdapter: NonNullable<MaxChannelPlugin['gateway']> = {
     ctx.log?.info(`[${account.accountId}] Starting MAX provider${route}`);
     return startMaxPolling({
       api: new MaxApi({ token, network }),
+      // A retry might target a newly created subscription at the same URL.
+      unsubscribeOnce: (url) => new MaxApi({ token, network, retryAttempts: 1 }).unsubscribe(url),
       account,
       config: ctx.cfg,
       abortSignal: ctx.abortSignal,

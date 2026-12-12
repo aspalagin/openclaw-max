@@ -4,7 +4,7 @@
  * Merely finding our configured URL on a legacy install is not proof.
  */
 import { createHmac } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import type { ChannelLogSink } from 'openclaw/plugin-sdk/channel-contract';
@@ -13,7 +13,7 @@ import { resolveStateDir } from 'openclaw/plugin-sdk/state-paths';
 
 import type { MaxApi, MaxSubscription } from './api.js';
 import { MAX_WEBHOOK_UPDATE_TYPES } from './monitor-types.js';
-import { readMaxWebhook } from './subscription-guard.js';
+import { readMaxSubscriptions, readMaxWebhook } from './subscription-guard.js';
 import { canonicalMaxWebhookUrl, subscribeMaxWebhook } from './webhook.js';
 
 export type MaxSubscriptionOwner = {
@@ -67,6 +67,66 @@ export async function createMaxSubscription(
     // down a working webhook. It can never authorize a later removal.
     log?.warn(
       `[${accountId}] MAX subscription receipt not saved; switching to polling requires manual verification`,
+    );
+  }
+}
+
+/** A legacy install can resume without a receipt, but must never override a conflicting one. */
+export async function verifyMaxSubscriptionOwner(
+  owner: MaxSubscriptionOwner,
+  item: MaxSubscription,
+  allowLegacy = false,
+): Promise<boolean> {
+  let receipt: { version?: unknown; proof?: unknown } | null;
+  try {
+    receipt = JSON.parse(await readFile(receiptPath(owner.botUserId), 'utf8'));
+  } catch (error) {
+    if (allowLegacy && (error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw new Error('MAX subscription receipt missing or unreadable; verify ownership manually');
+  }
+  if (
+    receipt?.version !== 1 ||
+    receipt.proof !== proof(owner, item) ||
+    canonicalMaxWebhookUrl(item.url) !== owner.webhookUrl
+  ) {
+    throw new Error('MAX subscription ownership not confirmed; verify the URL, account and secret');
+  }
+  return true;
+}
+
+/**
+ * MAX has no conditional DELETE. Hold both leases, bind the expected URL and
+ * creation time to our receipt, and re-read immediately before consuming it.
+ * Disarm before sending: neither an ambiguous response nor a crash authorizes
+ * a second DELETE on restart. Never attempt a compensating POST.
+ */
+export async function removeOwnedMaxSubscription(
+  params: MaxSubscriptionOwner & {
+    api: MaxApi;
+    previous: MaxSubscription;
+    abortSignal: AbortSignal;
+    unsubscribeOnce: MaxApi['unsubscribe'];
+  },
+): Promise<void> {
+  const { api, previous, abortSignal, webhookUrl } = params;
+  const path = receiptPath(params.botUserId);
+  await verifyMaxSubscriptionOwner(params, previous);
+  const current = await readMaxWebhook(api, webhookUrl);
+  if (!current || proof(params, previous) !== proof(params, current)) {
+    throw new Error('MAX subscription changed during switch; verify ownership manually');
+  }
+  if (abortSignal.aborted) return;
+  await unlink(path);
+  if (abortSignal.aborted) return;
+  try {
+    const result = await params.unsubscribeOnce(current.url);
+    if (result?.success !== true || (await readMaxSubscriptions(api)).length !== 0) {
+      throw new Error('MAX webhook removal not confirmed');
+    }
+  } catch (cause) {
+    throw new Error(
+      'MAX webhook removal unconfirmed; inspect GET /subscriptions before proceeding',
+      { cause },
     );
   }
 }

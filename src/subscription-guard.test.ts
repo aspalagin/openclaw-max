@@ -53,7 +53,7 @@ function monitor(settings: MaxAccountConfig = webhook, botId = 781236) {
     expect(api.getUpdates).not.toHaveBeenCalled();
     expect(api.setMyCommands).not.toHaveBeenCalled();
   }
-  return { api, controller, opts, unregister, expectNoChanges };
+  return { api, controller, opts, unregister, subscriptions, expectNoChanges };
 }
 
 beforeEach(() => {
@@ -242,4 +242,126 @@ describe('MAX consumer leases', () => {
     ).rejects.toThrow(/test failure/);
     await child(781239);
   });
+});
+
+describe('explicit webhook to polling switch', () => {
+  const polling: MaxAccountConfig = { ...webhook, transport: 'polling' };
+  async function startOwned(botId: number) {
+    const test = monitor(webhook, botId);
+    const started = startMaxPolling(test.opts);
+    try {
+      await vi.waitFor(() => expect(test.api.setMyCommands).toHaveBeenCalledOnce());
+      expect(test.api.subscribe).toHaveBeenCalledOnce();
+    } finally {
+      test.controller.abort();
+      await started;
+    }
+  }
+  function switchToPolling(botId: number, config: MaxAccountConfig = polling) {
+    const test = monitor(config, botId);
+    test.subscriptions.push(registered);
+    const start = () => startMaxPolling({ ...test.opts, unsubscribeOnce: test.api.unsubscribe });
+    return { ...test, start };
+  }
+
+  it('resumes our webhook without a POST and refuses unverified secret rotation', async () => {
+    const botId = 781246;
+    await startOwned(botId);
+    const test = monitor(webhook, botId);
+    test.subscriptions.push(registered);
+    const running = startMaxPolling(test.opts);
+    try {
+      await vi.waitFor(() => expect(test.api.setMyCommands).toHaveBeenCalledOnce());
+      expect(test.api.subscribe).not.toHaveBeenCalled();
+      expect(test.api.unsubscribe).not.toHaveBeenCalled();
+    } finally {
+      test.controller.abort();
+      await running;
+    }
+    const rotated = monitor({ ...webhook, webhookSecret: 'new-secret' }, botId);
+    rotated.subscriptions.push(registered);
+    await expect(startMaxPolling(rotated.opts)).rejects.toThrow(/ownership/);
+    rotated.expectNoChanges();
+  });
+
+  it('only removes a verified subscription, then confirms absence before commands or polling', async () => {
+    const botId = 781241;
+    await startOwned(botId);
+    const test = switchToPolling(botId);
+    test.api.unsubscribe.mockImplementationOnce(async () => {
+      test.subscriptions.length = 0;
+      return { success: true };
+    });
+    await test.start();
+    expect(test.api.unsubscribe).toHaveBeenCalledExactlyOnceWith(url);
+    const order = test.api.getSubscriptions.mock.invocationCallOrder;
+    expect(order).toHaveLength(3);
+    expect(order[1]).toBeLessThan(test.api.unsubscribe.mock.invocationCallOrder[0]);
+    expect(order[2]).toBeGreaterThan(test.api.unsubscribe.mock.invocationCallOrder[0]);
+    expect(order[2]).toBeLessThan(test.api.setMyCommands.mock.invocationCallOrder[0]);
+    expect(order[2]).toBeLessThan(test.api.getUpdates.mock.invocationCallOrder[0]);
+    const replay = switchToPolling(botId);
+    await expect(replay.start()).rejects.toThrow(/receipt/);
+    replay.expectNoChanges();
+  });
+
+  it('does not adopt a matching URL on restart or accept legacy credentials as proof', async () => {
+    const test = switchToPolling(781242);
+    await expect(test.start()).rejects.toThrow(/receipt/);
+    test.expectNoChanges();
+  });
+
+  it('requires explicit polling, original account, secret, previous URL and a single unchanged subscription', async () => {
+    const botId = 781243;
+    await startOwned(botId);
+    const trials = [
+      switchToPolling(botId, {}),
+      switchToPolling(botId, { ...polling, webhookSecret: 'new-secret' }),
+      switchToPolling(botId, { ...polling, webhookUrl: foreign.url }),
+      switchToPolling(botId),
+      switchToPolling(botId),
+      switchToPolling(botId),
+    ];
+    trials[3].opts.account.accountId = 'different';
+    trials[4].subscriptions.push(foreign);
+    trials[5].subscriptions[0] = { ...registered, time: registered.time + 1 };
+    for (const test of trials) {
+      await expect(test.start()).rejects.toThrow();
+      test.expectNoChanges();
+    }
+  });
+
+  it('re-reads under the URL lease and does not delete a replacement', async () => {
+    const botId = 781244;
+    await startOwned(botId);
+    const test = switchToPolling(botId);
+    test.api.getSubscriptions
+      .mockResolvedValueOnce({ subscriptions: [registered] })
+      .mockResolvedValueOnce({ subscriptions: [{ ...registered, time: 9876 }] });
+    await expect(test.start()).rejects.toThrow(/changed/);
+    test.expectNoChanges();
+  });
+
+  it.each(['response lost', 'still active', 'success false', 'read failed'])(
+    'never retries or starts polling on ambiguous deletion: %s',
+    async (scenario) => {
+      const botId = 781245;
+      await startOwned(botId);
+      const test = switchToPolling(botId);
+      test.api.unsubscribe.mockImplementationOnce(async () => {
+        if (scenario === 'response lost') throw new Error('timeout');
+        if (scenario === 'read failed')
+          test.api.getSubscriptions.mockRejectedValueOnce(new Error('403'));
+        return { success: scenario !== 'success false' };
+      });
+      await expect(test.start()).rejects.toThrow(/unconfirmed/);
+      expect(test.api.unsubscribe).toHaveBeenCalledOnce();
+      expect(test.api.getUpdates).not.toHaveBeenCalled();
+      expect(test.api.setMyCommands).not.toHaveBeenCalled();
+      expect(test.api.subscribe).not.toHaveBeenCalled();
+      const retry = switchToPolling(botId);
+      await expect(retry.start()).rejects.toThrow(/receipt/);
+      retry.expectNoChanges();
+    },
+  );
 });

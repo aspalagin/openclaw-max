@@ -13,7 +13,8 @@ import {
   sleepWithAbort,
 } from 'openclaw/plugin-sdk/runtime-env';
 
-import { MaxApiError, type MaxUpdate } from './api.js';
+import { type MaxApi, MaxApiError, type MaxUpdate } from './api.js';
+import { withMaxWebhookUrlLease } from './consumer-lease.js';
 import { dispatchUpdate } from './dispatch.js';
 import { isMaxGatewayDrainingError, waitForMaxDrainRetry } from './gateway-drain.js';
 import {
@@ -21,19 +22,65 @@ import {
   type MaxMonitorOptions,
   type MaxStatusPatch,
 } from './monitor-types.js';
-import { readMaxSubscriptions } from './subscription-guard.js';
+import { checkMaxPeers, readMaxSubscriptions } from './subscription-guard.js';
+import { removeOwnedMaxSubscription } from './subscription-owner.js';
 import { runWithMaxTurnAdoption } from './turn-adoption.js';
 import { type MaxUpdateJournal, openMaxUpdateJournal } from './update-journal.js';
-import { maxUpdateDedupeKey } from './webhook.js';
+import { canonicalMaxWebhookUrl, maxUpdateDedupeKey } from './webhook.js';
 import { resolveMaxEventMaxAgeMs, staleMaxUpdateAgeMs } from './webhook-queue.js';
+import { resolveMaxWebhookSecret } from './webhook-secret.js';
 
-/** An active subscription blocks polling; absence of evidence is not permission to delete. */
-export async function assertMaxPollingAvailable(opts: MaxMonitorOptions): Promise<void> {
-  if ((await readMaxSubscriptions(opts.api)).length > 0) {
+export type MaxConsumerOptions = MaxMonitorOptions & {
+  /** Separate capability: the ordinary API client retries DELETE on network errors. */
+  unsubscribeOnce?: MaxApi['unsubscribe'];
+};
+
+/**
+ * A switch requires explicit polling AND the old URL and secret. Removing
+ * webhookUrl alone is not consent. An idle URL in a legacy polling config
+ * must not reserve another bot's public URL after the handoff.
+ */
+export async function assertMaxPollingAvailable(
+  opts: MaxConsumerOptions,
+  botUserId: number,
+): Promise<void> {
+  const { api, account, abortSignal, unsubscribeOnce, log } = opts;
+  const subscriptions = await readMaxSubscriptions(api);
+  if (subscriptions.length === 0 || abortSignal.aborted) return;
+  const rawUrl = account.config.webhookUrl?.trim();
+  if (
+    subscriptions.length !== 1 ||
+    account.config.transport !== 'polling' ||
+    !rawUrl ||
+    !unsubscribeOnce
+  ) {
     throw new Error(
-      'MAX active webhook blocks polling; verify subscription ownership before switching transport',
+      'MAX active webhook blocks polling; verify ownership and explicitly select polling with the previous webhookUrl',
     );
   }
+  const webhookUrl = canonicalMaxWebhookUrl(rawUrl);
+  const previous = subscriptions[0];
+  if (canonicalMaxWebhookUrl(previous.url) !== webhookUrl) {
+    throw new Error(
+      'MAX active webhook does not match the previous webhookUrl; refusing to remove it',
+    );
+  }
+  await withMaxWebhookUrlLease(webhookUrl, async () => {
+    await checkMaxPeers(opts, webhookUrl);
+    const secret = await resolveMaxWebhookSecret(account, opts.state, false);
+    await removeOwnedMaxSubscription({
+      api,
+      accountId: account.accountId,
+      botUserId,
+      webhookUrl,
+      secret,
+      previous,
+      abortSignal,
+      unsubscribeOnce,
+    });
+    if (!abortSignal.aborted)
+      log?.info(`[${account.accountId}] MAX verified webhook removal; switching to polling`);
+  });
 }
 
 /** Pause after failed polls: 2 s doubling up to 60 s, plus up to 20% jitter; a good poll resets it. */
