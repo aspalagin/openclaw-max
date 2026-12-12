@@ -47,16 +47,16 @@ Version 0.12.0. Changes: [CHANGELOG.md](https://github.com/aspalagin/openclaw-ma
 | Sticker | Sticker code and image | `sticker` action by code |
 | Contact | Name and phones parsed from the VCard, MAX profile | `sendAttachment` with `type="contact"` |
 | Location | Coordinates and a map link | `sendAttachment` with `type="location"` |
-| Share card | Title, description and link | — |
+| Share card | Title, description and link | `maxShareUrl` |
 | Channel post comments | New comments follow group access and mention rules; each post has its own conversation | Text replies under the same post, not new channel posts |
 | Forwarded message | Text and attachments with the original author; the sender's own comment comes first | — |
 | Reply | Quote of the replied-to message (up to 1000 characters) and its author | Yes, as a MAX reply (`replyTo`) |
 | Inline keyboard | Button presses: callbacks, approvals, command menus | 7 button types (callback, link, message, clipboard, open_app, request_contact, request_geo_location); OpenClaw `presentation` blocks rendered as text and keyboards |
 | Edited message | Processed again as a new message | `edit` action; draft streaming edits one message |
-| Deleted message | Ignored (logged at debug level) | `delete` action |
+| Deleted message | Optional owner notification | `delete` action |
 | Pin | — | `pin` / `unpin` in groups and channels; `delivery.pin` |
 | Bot start (deep link) | Delivered to the agent as `/start` or `/start <payload>`; like messages, skipped when older than `maxEventAgeMinutes` | — |
-| Typing indicator, read receipt | — | `typing_on` for the whole turn; `mark_seen` on incoming messages (`markSeen`) |
+| Typing indicator, read receipt | — | `typing_on`, upload indicators for known chats; `mark_seen` on incoming messages (`markSeen`) |
 
 Reactions and polls are not supported.
 
@@ -294,6 +294,16 @@ message(action="sendAttachment", target="CHAT_ID", type="contact", contactName="
 message(action="sticker", target="CHAT_ID", stickerId="CODE")
 message(action="pin", target="CHAT_ID", messageId="MID")
 ```
+
+**Cards, HTML and edits.** `maxShareUrl` attaches a public HTTP(S) URL preview rather than uploading a page as a file. `maxFormat="html"` sends MAX-supported markup without Markdown conversion; use one complete fragment within the message limit. Do not mix cards, HTML or `maxButtons` with `presentation`.
+
+```
+message(action="sendAttachment", target="-123456", maxShareUrl="https://example.org/news")
+message(action="send", target="-123456", message="<b>News</b>", maxFormat="html")
+message(action="edit", messageId="mid.example", maxButtons=[])
+```
+
+An `edit` without attachments or buttons changes the text only. `maxButtons: []` removes just the keyboard while keeping media by MAX tokens, or fails if the media cannot be preserved. `attachments: []` clears all attachments including the keyboard. `media` or a list of files replaces the entire set: include the desired keyboard in the same edit. Comments remain text-only. On `request_geo_location`, `quick: true` skips additional location confirmation; omit it unless explicitly requested.
 
 - `attachments=[…]` sends several files; images and videos go as albums of up to 12, audio and files one by one. The result has `messageIds`; failed items are listed in `mediaErrors`.
 - `silent=true` sends without a push notification; MAX channels always notify.
