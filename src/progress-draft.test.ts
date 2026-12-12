@@ -2,14 +2,20 @@
  * Tests for the turn-status message (streaming.mode "progress"): shown after
  * core's start delay, edited in place at most once a second, deleted after a
  * delivered final or an unused turn, kept after an error final or a failed
- * delivery; status errors never fail the turn.
+ * delivery; status errors never fail the turn. Tool rows carry the glyph and
+ * the label of a shell tool, and keep their status for core.
  */
 
+import { buildChannelProgressDraftLineForEntry } from 'openclaw/plugin-sdk/channel-outbound';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ResolvedMaxAccount } from './accounts.js';
 import { MaxConfigSchema } from './config-schema.js';
-import { createMaxProgressDraft, MAX_PROGRESS_THROTTLE_MS } from './progress-draft.js';
+import {
+  createMaxProgressDraft,
+  MAX_PROGRESS_THROTTLE_MS,
+  shapeMaxToolRow,
+} from './progress-draft.js';
 import type * as SendModule from './send.js';
 import { deleteMaxMessage, editMaxMessage, sendMaxMessage } from './send.js';
 
@@ -41,6 +47,46 @@ const tool = (itemId: string, name: string) => ({
   name,
   title: `${name} work`,
 });
+
+/**
+ * An agent activity item as the reply dispatcher forwards it to onItemEvent:
+ * the display label, the detail core derived from the arguments, and whether
+ * the tool runs a shell command.
+ */
+function activity(
+  toolCallId: string,
+  name: string,
+  patch: {
+    phase?: 'start' | 'end';
+    status?: string;
+    title?: string;
+    meta?: string;
+    commandBearing?: boolean;
+  } = {},
+) {
+  return {
+    itemId: `tool:${toolCallId}`,
+    kind: 'tool',
+    name,
+    phase: 'start',
+    title: 'Exec',
+    ...patch,
+  };
+}
+
+/** The glyph core puts on an exec row for a channel that asks for `toolIcons`. */
+function coreExecGlyph(config: ResolvedMaxAccount['config']): string | undefined {
+  // The oldest supported SDK does not know `toolIcons` (it adds the glyph on
+  // its own); the widened type keeps the call valid there.
+  const options: Parameters<typeof buildChannelProgressDraftLineForEntry>[2] & {
+    toolIcons?: boolean;
+  } = { toolIcons: true };
+  return buildChannelProgressDraftLineForEntry(
+    config,
+    { event: 'item', itemId: 'tool:probe', name: 'exec', title: 'Exec', commandBearing: true },
+    options,
+  )?.icon;
+}
 
 async function settle(ms: number) {
   await vi.advanceTimersByTimeAsync(ms);
@@ -216,6 +262,154 @@ describe('MAX turn status (progress draft)', () => {
     await settle(3000);
     expect(send).not.toHaveBeenCalled();
     await progress.close();
+  });
+});
+
+describe('MAX turn status: tool rows', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    send.mockClear();
+    edit.mockClear();
+    del.mockClear();
+    send.mockImplementation(async () => ({ messageId: 'mid.status' }) as never);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('reads "<glyph> <label> · <detail>: <status>", without bullets', async () => {
+    const raw = account({ progress: { toolProgress: true, commandText: 'raw' } });
+    const progress = createMaxProgressDraft({ account: raw, chatId: '5005' });
+    const inspect = { meta: 'Inspect resolver config and tools', commandBearing: true };
+    await progress.replyOptions.onItemEvent(
+      activity('c1', 'exec', { ...inspect, status: 'running' }),
+    );
+    await settle(2000);
+    expect(send.mock.calls.at(-1)?.[1]).toContain(
+      'Exec · Inspect resolver config and tools: running',
+    );
+
+    await progress.replyOptions.onItemEvent(
+      activity('c1', 'exec', { ...inspect, phase: 'end', status: 'completed' }),
+    );
+    await progress.replyOptions.onItemEvent(
+      activity('c2', 'exec', {
+        meta: 'Show sandbox routes',
+        commandBearing: true,
+        phase: 'end',
+        status: 'failed',
+      }),
+    );
+    await settle(MAX_PROGRESS_THROTTLE_MS + 100);
+    const text = edit.mock.calls.at(-1)?.[1] ?? '';
+    const rows = text.split('\n').filter((row) => row.includes('Exec ·'));
+    expect(rows).toHaveLength(2);
+
+    // Core adds the glyph itself up to OpenClaw 2026.10.4 and, from 2026.10.5,
+    // only to channels that ask for `toolIcons`.
+    const glyph = coreExecGlyph(raw.config);
+    expect(glyph).toBeTruthy();
+    const head = `${glyph} Exec ·`;
+    expect(rows[0]).toBe(`${head} Inspect resolver config and tools`);
+    expect(rows[1]).toBe(`${head} Show sandbox routes: failed`);
+    for (const row of rows) expect(row).not.toMatch(/^[•-]\s/);
+    await progress.close();
+  });
+
+  it('keeps the detail of a shell command hidden unless commandText is raw', async () => {
+    const progress = createMaxProgressDraft({ account: account(), chatId: '5005' });
+    await progress.replyOptions.onItemEvent(
+      activity('c1', 'exec', { meta: 'Inspect resolver config and tools', commandBearing: true }),
+    );
+    await progress.replyOptions.onItemEvent(
+      activity('c3', 'read', { title: 'Read', meta: 'from /etc/hosts' }),
+    );
+    await settle(2000);
+    const text = send.mock.calls.at(-1)?.[1] ?? '';
+    expect(text).toContain('Exec');
+    expect(text).not.toContain('Inspect resolver config and tools');
+    // Tools that do not run a command keep their detail.
+    expect(text).toContain('Read · from /etc/hosts');
+    await progress.close();
+  });
+
+  it('keeps the failure visible when core compacts a long Read path', async () => {
+    const progress = createMaxProgressDraft({ account: account(), chatId: '5005' });
+    await progress.replyOptions.onItemEvent(
+      activity('c1', 'read', {
+        title: 'Read',
+        meta: `from /${'directory/'.repeat(30)}file.txt`,
+        phase: 'end',
+        status: 'failed',
+      }),
+    );
+    expect(send.mock.calls.at(-1)?.[1]).toMatch(/Read · from .*…: failed$/m);
+    await progress.close();
+  });
+
+  it('shows a failed tool row at once, as for any row that keeps its status', async () => {
+    const progress = createMaxProgressDraft({
+      account: account({ progress: { toolProgress: true, commandText: 'raw' } }),
+      chatId: '5005',
+    });
+    await progress.replyOptions.onItemEvent(
+      activity('c1', 'exec', {
+        meta: 'Show sandbox routes',
+        commandBearing: true,
+        phase: 'end',
+        status: 'failed',
+      }),
+    );
+    // No settle(): the row does not wait for core's start delay.
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls.at(-1)?.[1]).toContain('Exec · Show sandbox routes: failed');
+    await progress.close();
+  });
+});
+
+describe('shapeMaxToolRow', () => {
+  const line = { kind: 'item', text: 'Exec', label: 'Exec', toolName: 'exec' } as const;
+
+  it('joins icon, label and detail, and keeps the status for core', () => {
+    expect(
+      shapeMaxToolRow({
+        ...line,
+        id: 'tool:c1',
+        icon: '🛠️',
+        detail: 'Show sandbox routes',
+        status: 'failed',
+      }),
+    ).toEqual({
+      id: 'tool:c1',
+      kind: 'item',
+      label: '🛠️ Exec · Show sandbox routes',
+      text: '🛠️ Exec · Show sandbox routes',
+      status: 'failed',
+      toolName: 'exec',
+      prefix: false,
+    });
+  });
+
+  it('adds nothing where there is no icon, detail or status', () => {
+    expect(shapeMaxToolRow(line)).toEqual({
+      kind: 'item',
+      label: 'Exec',
+      text: 'Exec',
+      toolName: 'exec',
+      prefix: false,
+    });
+    expect(shapeMaxToolRow({ ...line, icon: '🛠️', status: 'running' }).label).toBe('🛠️ Exec');
+    expect(shapeMaxToolRow(line)).not.toHaveProperty('icon');
+    expect(shapeMaxToolRow(line)).not.toHaveProperty('detail');
+    expect(shapeMaxToolRow(line)).not.toHaveProperty('status');
+  });
+
+  it('does not repeat a detail that is the label or the status', () => {
+    expect(shapeMaxToolRow({ ...line, label: 'Update', detail: 'Update' }).label).toBe('Update');
+    expect(shapeMaxToolRow({ ...line, detail: 'failed', status: 'failed' })).toMatchObject({
+      label: 'Exec',
+      status: 'failed',
+    });
   });
 });
 

@@ -2,6 +2,7 @@
  * Tests for the MAX typing indicator keepalive (SDK typing lifecycle).
  */
 
+import { createTypingCallbacks } from 'openclaw/plugin-sdk/channel-outbound';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -74,9 +75,53 @@ describe('createMaxTypingCallbacks', () => {
 
     await vi.advanceTimersByTimeAsync(MAX_TYPING_KEEPALIVE_MS * 5);
     expect(sendAction).toHaveBeenCalledTimes(sent);
-    // A late reply-start signal after the stop does not revive the indicator.
+  });
+
+  it('follows core when a queued turn explicitly starts after idle', async () => {
+    // In 2026.12.9 an explicit start reopens a stopped cycle. Older SDKs
+    // permanently seal it. Probe the SDK (including prereleases), not MAX.
+    const start = vi.fn(async () => undefined);
+    const core = createTypingCallbacks({ start, onStartError: vi.fn() });
+    await core.onReplyStart();
+    await flush();
+    core.onIdle?.();
+    expect(start).toHaveBeenCalledTimes(1);
+    await core.onReplyStart();
+    await flush();
+    core.onIdle?.();
+    const reopens = start.mock.calls.length === 2;
+
+    const { api, sendAction } = makeApi();
+    const typing = createMaxTypingCallbacks({ api, chatId: 70, onError: vi.fn() });
     await typing.onReplyStart();
-    expect(sendAction).toHaveBeenCalledTimes(sent);
+    await flush();
+    typing.onIdle?.();
+    await vi.advanceTimersByTimeAsync(MAX_TYPING_KEEPALIVE_MS * 2);
+    expect(sendAction).toHaveBeenCalledTimes(1);
+
+    await typing.onReplyStart();
+    await flush();
+    expect(sendAction).toHaveBeenCalledTimes(reopens ? 2 : 1);
+    await vi.advanceTimersByTimeAsync(MAX_TYPING_KEEPALIVE_MS);
+    expect(sendAction).toHaveBeenCalledTimes(reopens ? 3 : 1);
+    typing.onIdle?.();
+    await vi.advanceTimersByTimeAsync(MAX_TYPING_KEEPALIVE_MS * 3);
+    expect(sendAction).toHaveBeenCalledTimes(reopens ? 3 : 1);
+  });
+
+  it('does not rearm the keepalive when an in-flight start resolves after idle', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { api, sendAction } = makeApi(() => pending);
+    const typing = createMaxTypingCallbacks({ api, chatId: 70, onError: vi.fn() });
+    await typing.onReplyStart();
+    expect(sendAction).toHaveBeenCalledTimes(1);
+    typing.onIdle?.();
+    release();
+    await vi.advanceTimersByTimeAsync(MAX_TYPING_KEEPALIVE_MS * 5);
+    expect(sendAction).toHaveBeenCalledTimes(1);
   });
 
   it('stops refreshing on cleanup (error or abort path)', async () => {

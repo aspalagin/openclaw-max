@@ -319,6 +319,8 @@ With core's progress streaming, one status message shows what the agent is doing
 
 Other `streaming.progress` keys (`label`, `labels`, `maxLines`, `maxLineChars`, `commandText`) are core settings. If status sending fails, only the status stops; the turn is not affected.
 
+Tool rows carry the glyph and follow Telegram's row: the tool glyph, its label, then the detail after a middle dot (`🛠️ Exec · check the configuration`, `📖 Read · /etc/hosts`). Core separates the status with a colon: `🛠️ Exec: running`, `🛠️ Exec · show routes: failed` (Telegram puts a space before the status). Core shows the detail of exec/bash rows only with `streaming.progress.commandText: "raw"` (default `status`). Core added the glyph on its own up to OpenClaw 2026.10.4 and, from 2026.10.5, only to channels that ask for it; the plugin asks, so the glyph is there on every supported version.
+
 ## Multiple accounts and inheritance
 
 Several MAX bots can run from one gateway. The top-level `channels.max` is the default account; named accounts live under `accounts`:

@@ -10,13 +10,18 @@
  * an error final or a failed delivery). This module is the MAX transport:
  * send once, then edit in place, at most one call per second
  * (createDraftStreamLoop) — half of MAX's two edits per second per chat.
+ * It only reshapes tool rows (shapeMaxToolRow).
  */
 
 import type { ChannelLogSink } from 'openclaw/plugin-sdk/channel-contract';
 import {
+  buildChannelProgressDraftLine,
+  compactChannelProgressDraftLine,
   createChannelProgressDraftCompositor,
   createDraftStreamLoop,
   createLivePreviewLifecycle,
+  resolveChannelProgressDraftMaxLineChars,
+  resolveChannelStreamingPreviewCommandText,
 } from 'openclaw/plugin-sdk/channel-outbound';
 
 import type { ResolvedMaxAccount } from './accounts.js';
@@ -28,6 +33,17 @@ export const MAX_PROGRESS_THROTTLE_MS = 1000;
 const MAX_PROGRESS_MAX_CHARS = 4000;
 
 type Compositor = ReturnType<typeof createChannelProgressDraftCompositor>;
+type CompositorParams = Parameters<typeof createChannelProgressDraftCompositor>[0];
+type ProgressEntry = CompositorParams['entry'];
+type ProgressEventLineBuilder = NonNullable<CompositorParams['buildProgressEventLine']>;
+type ProgressDraftLine = NonNullable<ReturnType<typeof buildChannelProgressDraftLine>>;
+/**
+ * `toolIcons` reached the SDK with OpenClaw 2026.10.5, where the tool glyph
+ * became opt-in. The plugin still supports 2026.9.6, whose type does not know
+ * the option and whose core adds the glyph on its own; the widened type keeps
+ * the call valid there.
+ */
+type MaxCompositorParams = CompositorParams & { toolIcons?: boolean };
 
 /** Progress callbacks of the reply dispatch (GetReplyOptions subset). */
 export interface MaxProgressReplyOptions {
@@ -62,6 +78,59 @@ export interface MaxProgressDraft {
    * unless the turn failed.
    */
   close(params?: { failed?: boolean }): Promise<void>;
+}
+
+/**
+ * A tool row close to the one Telegram shows: "<icon> <label> · <detail>",
+ * with the status after a colon where core puts it ("<icon> <label>:
+ * <status>"). Core's own line drops the label of a shell tool (the detail
+ * takes its place) and puts a failed status in front of the detail ("failed;
+ * show routes"). `status` stays on the row, so core goes on treating a
+ * failed, errored or blocked tool row as it does now. Exported for tests.
+ */
+export function shapeMaxToolRow(
+  line: ProgressDraftLine,
+  maxLineChars = resolveChannelProgressDraftMaxLineChars(undefined),
+): ProgressDraftLine {
+  const parts = [line.icon, line.label].filter(Boolean);
+  // A detail that repeats the label or already is the status adds nothing.
+  if (line.detail && line.detail !== line.label && line.detail !== line.status) {
+    parts.push(`· ${line.detail}`);
+  }
+  // Core appends the status after the label. Reserve its space before a
+  // long detail can push it past the end of the compact row.
+  const label = parts.join(' ');
+  const text =
+    line.status && line.status !== 'completed'
+      ? compactChannelProgressDraftLine(label, maxLineChars - Array.from(line.status).length - 2)
+      : label;
+  // toolName stays, so core still treats the row as a command row when it
+  // compacts a long line. No bullet: the glyph leads the row.
+  return {
+    id: line.id,
+    kind: line.kind,
+    label: text,
+    text,
+    ...(line.status === undefined ? {} : { status: line.status }),
+    toolName: line.toolName,
+    prefix: false,
+  };
+}
+
+/** Tool rows of the turn status, shaped close to the rows of Telegram. */
+function createMaxProgressEventLine(entry: ProgressEntry): ProgressEventLineBuilder {
+  const maxLineChars = resolveChannelProgressDraftMaxLineChars(entry);
+  const commandText = resolveChannelStreamingPreviewCommandText(entry);
+  return (input, options) => {
+    // The entry builder can shorten the tool title to “…” before MAX has
+    // shaped the detail. Let core filter commands, then compact the MAX row.
+    const line = buildChannelProgressDraftLine(input, {
+      ...options,
+      commandText: options?.commandText ?? commandText,
+    });
+    if (input.event !== 'item' || !line || !line.toolName) return line;
+    return shapeMaxToolRow(line, maxLineChars);
+  };
 }
 
 export function createMaxProgressDraft(params: {
@@ -142,12 +211,16 @@ export function createMaxProgressDraft(params: {
     },
   });
 
-  const compositor = createChannelProgressDraftCompositor({
+  const compositorParams: MaxCompositorParams = {
     preparedItems: true,
-    entry: account.config as Parameters<typeof createChannelProgressDraftCompositor>[0]['entry'],
+    entry: account.config as ProgressEntry,
     mode: 'progress',
     active: true,
     seed: `${account.accountId}:${chatId}`,
+    // The glyph of each tool. Core added it unconditionally until 2026.10.4
+    // and, from 2026.10.5, only to channels that ask for it.
+    toolIcons: true,
+    buildProgressEventLine: createMaxProgressEventLine(account.config as ProgressEntry),
     update: async (text, options) => {
       if (stopped) return false;
       loop.update(text);
@@ -165,7 +238,8 @@ export function createMaxProgressDraft(params: {
         log?.warn(`[${account.accountId}] MAX progress status delete failed: ${String(err)}`);
       });
     },
-  });
+  };
+  const compositor = createChannelProgressDraftCompositor(compositorParams);
 
   /** Progress may change until the final answer starts; verbose mode owns it otherwise. */
   const canPush = () => !stopped && !lifecycle.finalStarted && !verboseActive();
