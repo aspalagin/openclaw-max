@@ -503,8 +503,10 @@ export class MaxApi {
         url.toString(),
         {
           method,
-          // A 307/308 must not implicitly replay a message POST.
-          ...(delivery ? { redirect: 'error' } : {}),
+          // A 307/308 must not implicitly replay a delivery or change a subscription.
+          ...(delivery || (path === '/subscriptions' && method !== 'GET')
+            ? { redirect: 'error' }
+            : {}),
           headers: {
             Authorization: this.token,
             ...(body ? { 'Content-Type': 'application/json' } : {}),
