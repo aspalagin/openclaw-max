@@ -155,6 +155,8 @@ export interface MaxInlineKeyboardButton {
   text: string;
   payload?: string;
   url?: string;
+  /** request_geo_location: send without the usual confirmation (default false). */
+  quick?: boolean;
   /** open_app: public name of the bot wired to the mini app (required for open_app) */
   web_app?: string;
   /** open_app: id of the bot wired to the mini app */

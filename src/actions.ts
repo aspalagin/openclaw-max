@@ -12,12 +12,12 @@ import { listMaxAccountIds, resolveMaxAccount } from './accounts.js';
 import { assertMaxActionInScope, currentMaxChatForAccount } from './action-scope.js';
 import { assertCommentFields, resolveCommentPost } from './comments.js';
 import { handleCommentAction } from './outbound/action-comments.js';
+import { handleEditAction } from './outbound/action-edit.js';
 import { mediaSourceParams, readTargetParam } from './outbound/action-params.js';
 import { assertMaxActionEnabled, checkedDeliveryPin } from './outbound/action-policy.js';
 import { handleSendAction } from './outbound/action-send.js';
-import { formatMaxText } from './outbound/content.js';
 import { stripMaxPrefix } from './outbound/target.js';
-import { deleteMaxMessage, editMaxMessage, pinMaxMessage, unpinMaxMessage } from './send.js';
+import { deleteMaxMessage, pinMaxMessage, unpinMaxMessage } from './send.js';
 
 const providerId = 'max';
 function listEnabledAccounts(cfg: OpenClawConfig) {
@@ -129,19 +129,7 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
       return handleSendAction(ctx, account, requireTarget());
     }
 
-    if (action === 'edit') {
-      const messageId = readStringParam(params, 'messageId', { required: true });
-      await assertMaxActionInScope(ctx, account, { messageId });
-      const text = readStringParam(params, 'message', {
-        required: true,
-        allowEmpty: true,
-      });
-      await editMaxMessage(messageId, formatMaxText(text, account), {
-        token: account.token,
-        format: 'markdown',
-      });
-      return jsonResult({ ok: true, messageId });
-    }
+    if (action === 'edit') return handleEditAction(ctx, account);
 
     if (action === 'delete') {
       const messageId = readStringParam(params, 'messageId', { required: true });

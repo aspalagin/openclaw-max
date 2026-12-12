@@ -1,4 +1,10 @@
-import { MaxApi, MaxApiError, type MaxAttachment, type MaxStickerAttachment } from '../api.js';
+import {
+  MaxApi,
+  MaxApiError,
+  type MaxAttachment,
+  type MaxNewMessageBody,
+  type MaxStickerAttachment,
+} from '../api.js';
 import {
   assertMaxCallbackConfirmed,
   MaxUnconfirmedDeliveryError,
@@ -11,7 +17,7 @@ import { type MaxSendOutcome, resolveToken, sendWithBody } from './request.js';
 import { resolveMaxTarget } from './target.js';
 
 /**
- * Run a formatted text request; when MAX refuses the markup, repeat it once
+ * Only Markdown may degrade: when MAX refuses the markup, repeat it once
  * without `format` (the text goes as written). The second failure propagates.
  */
 async function withPlainTextFallback<T>(
@@ -22,7 +28,7 @@ async function withPlainTextFallback<T>(
   try {
     return await attempt(opts);
   } catch (err) {
-    if (!opts.format || !text.trim() || !isMaxFormatRejection(err)) throw err;
+    if (opts.format !== 'markdown' || !text.trim() || !isMaxFormatRejection(err)) throw err;
     const code = err instanceof MaxApiError ? (err.code ?? err.status) : '';
     getMaxLogger().warn(`[MAX] ${opts.format} refused (${code}); resending as plain text`);
     return attempt({ ...opts, format: undefined });
@@ -30,8 +36,7 @@ async function withPlainTextFallback<T>(
 }
 
 /**
- * Send a text message to a MAX chat or user. A markup refusal is retried
- * once as plain text.
+ * Send text to a MAX chat or user. An explicit HTML request stays HTML.
  */
 export async function sendMaxMessage(
   to: string,
@@ -70,29 +75,31 @@ export async function answerMaxCallback(
 }
 
 /**
- * Edit an existing MAX message. PUT /messages keeps the current attachments
- * when `attachments` is absent/null and deletes them all on an empty list, so
- * the keyboard is sent only when `buttons` are given (it then replaces the
- * message attachments, e.g. adds buttons to a text-only stream draft). A
- * markup refusal is retried once as plain text.
+ * PUT /messages replaces the whole attachment set; [] clears it. Only legacy
+ * text/draft edits may fall back to plain text, never an explicit replacement.
  */
 export async function editMaxMessage(
   messageId: string,
-  text: string,
-  opts: MaxSendOptions = {},
+  text: string | undefined,
+  opts: MaxSendOptions & { attachments?: MaxNewMessageBody['attachments'] } = {},
 ): Promise<void> {
   const token = resolveToken(opts);
   const api = new MaxApi({ token, dispatch: opts.dispatch });
 
-  await withPlainTextFallback(text, opts, async (editOpts) => {
+  const attachments =
+    opts.attachments ?? (opts.buttons?.length ? [buildInlineKeyboard(opts.buttons)] : undefined);
+  const edit = async (editOpts: MaxSendOptions) => {
     const result = await api.editMessage(messageId, {
-      text: formatOutboundText(text, editOpts.format),
-      format: editOpts.format ?? undefined,
-      ...(opts.buttons?.length ? { attachments: [buildInlineKeyboard(opts.buttons)] } : {}),
+      ...(text !== undefined
+        ? { text: formatOutboundText(text, editOpts.format), format: editOpts.format }
+        : {}),
+      ...(attachments ? { attachments } : {}),
     });
     if (result?.success !== true)
       throw new MaxUnconfirmedDeliveryError('edit missing success=true');
-  });
+  };
+  if (opts.attachments != null) return edit(opts);
+  return withPlainTextFallback(text ?? '', opts, edit);
 }
 
 /**
@@ -198,6 +205,25 @@ export async function sendMaxContact(
     to,
     opts,
     body: buildMaxBody(opts, undefined, [{ type: 'contact', payload }]),
+  });
+}
+
+/** Native preview, not a file upload or a text-only URL fallback. */
+export async function sendMaxShare(
+  to: string,
+  share: MaxAttachment,
+  text: string,
+  opts: MaxSendOptions,
+): Promise<MaxSendOutcome> {
+  const api = new MaxApi({ token: resolveToken(opts), dispatch: opts.dispatch });
+  return sendWithBody({
+    api,
+    to,
+    opts,
+    body: buildMaxBody(opts, text || undefined, [
+      share,
+      ...(opts.buttons?.length ? [buildInlineKeyboard(opts.buttons)] : []),
+    ]),
   });
 }
 

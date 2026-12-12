@@ -4,9 +4,16 @@ import { readStringParam } from 'openclaw/plugin-sdk/param-readers';
 import { jsonResult } from 'openclaw/plugin-sdk/tool-results';
 
 import type { ResolvedMaxAccount } from '../accounts.js';
-import { assertMaxActionInScope } from '../action-scope.js';
-import { sendMaxContact, sendMaxLocation, sendMaxSticker } from '../send.js';
+import { assertMaxActionInScope, currentMaxChatForAccount } from '../action-scope.js';
+import { resolveMaxTextChunkLimit } from '../presentation.js';
+import { sendMaxContact, sendMaxLocation, sendMaxShare, sendMaxSticker } from '../send.js';
 import { getLastStickerCode } from '../sticker-cache.js';
+import {
+  assertMaxPresentationOptions,
+  maxShareAttachment,
+  readMaxFormat,
+  readMaxToolButtons,
+} from './action-options.js';
 import {
   readAsVoiceParam,
   readContactParams,
@@ -50,20 +57,48 @@ export async function handleSendAction(
   const finish = actionResult(ctx, account, to, pin);
   const presentation =
     action === 'send' ? normalizeMessagePresentation(params.presentation) : undefined;
+  if (params.presentation != null) assertMaxPresentationOptions(params);
+  const format = readMaxFormat(params);
+  const nativeButtons = readMaxToolButtons(params, 'send');
+  const share = await maxShareAttachment(params);
   const message =
     action === 'send'
-      ? (readStringParam(params, 'message', { required: !presentation, allowEmpty: true }) ?? '')
+      ? (readStringParam(params, 'message', {
+          required: !presentation && !share,
+          allowEmpty: true,
+          trim: format !== 'html',
+        }) ?? '')
       : action === 'sendAttachment'
-        ? (readStringParam(params, 'message') ?? readStringParam(params, 'caption') ?? '')
+        ? (readStringParam(params, 'message', { trim: format !== 'html' }) ??
+          readStringParam(params, 'caption', { trim: format !== 'html' }) ??
+          '')
         : '';
-  const { text, buttons, flags } = presentation
+  const {
+    text,
+    buttons: presentationButtons,
+    flags,
+  } = presentation
     ? await prepareMaxPayload(account, { text: message, presentation }, message, silent)
-    : prepareMaxContent(
-        account,
-        { text: message, channelData: { max: { buttons: params.buttons } } },
-        silent,
-      );
-  const opts = { token: account.token, dispatch: ctx, replyToMessageId: replyTo, ...flags };
+    : prepareMaxContent(account, { text: message, format }, silent);
+  const buttons = presentationButtons ?? nativeButtons;
+  if (format === 'html' && text.length > resolveMaxTextChunkLimit(cfg, account.accountId)) {
+    throw new Error('MAX HTML must fit in a single message; send smaller complete fragments');
+  }
+  const opts = {
+    token: account.token,
+    dispatch: ctx,
+    replyToMessageId: replyTo,
+    ...flags,
+    format: format ?? ('markdown' as const),
+  };
+  if (share) {
+    if (action === 'sendAttachment' && (params.pin === true || params.delivery != null))
+      throw new Error('Use MAX send to pin a share');
+    if (action === 'sticker' || readAsVoiceParam(params))
+      throw new Error('MAX share is not a sticker or voice message');
+    const sent = await sendMaxShare(to, share, text, { ...opts, buttons });
+    return finish(sent.messageId, sent.raw.message?.recipient?.chat_type);
+  }
 
   // A presentation is complete: the same render path as core, not a second attachment action.
   if (!presentation) {
@@ -74,6 +109,7 @@ export async function handleSendAction(
           ? readStringParam(params, 'stickerId')
           : undefined;
     if (sticker) {
+      if (format || nativeButtons) throw new Error('MAX stickers do not support format or buttons');
       if (action !== 'sticker') assertMaxActionEnabled(account, 'sticker');
       const sent = await sendMaxSticker(to, sticker, opts);
       return finish(sent.messageId, sent.raw.message?.recipient?.chat_type);
@@ -86,13 +122,15 @@ export async function handleSendAction(
           ? (readStringParam(params, 'type') ?? readStringParam(params, 'attachmentType'))
           : undefined;
       const location = readLocationParams(params);
-      if (location)
+      if (location) {
+        if (nativeButtons) throw new Error('MAX location does not support buttons');
         return sendMaxLocation(
           to,
           location,
           text || undefined,
-          action === 'send' ? { ...opts, format: 'markdown' } : opts,
+          action === 'send' ? opts : { ...opts, format },
         );
+      }
       if (
         action === 'sendAttachment' &&
         (type === 'location' ||
@@ -105,7 +143,11 @@ export async function handleSendAction(
       const name =
         readStringParam(params, 'contactName') ??
         (type === 'contact' ? (readStringParam(params, 'name') ?? 'Unknown') : undefined);
-      if (name) return sendMaxContact(to, readContactParams(params, name), opts);
+      if (name) {
+        if (format || nativeButtons)
+          throw new Error('MAX contact does not support format or buttons here');
+        return sendMaxContact(to, readContactParams(params, name), opts);
+      }
       return undefined;
     };
     if (action === 'send') {
@@ -115,9 +157,12 @@ export async function handleSendAction(
     const mediaMaxBytes = maxMediaBytes(account);
     const sources = readMediaSources(params, mediaMaxBytes);
     if (sources.length) {
+      const chatType = ctx.toolContext?.currentChatType;
       const result = await sendMaxMediaSources(to, text, sources, {
         ...opts,
-        format: 'markdown',
+        showUploadAction:
+          currentMaxChatForAccount(ctx, account) === to &&
+          (chatType === 'direct' || chatType === 'group'),
         buttons,
         mediaMaxBytes,
         localMedia: resolveMaxLocalMedia(cfg, ctx, ctx.agentId),

@@ -49,11 +49,18 @@ export async function assertCommentPost(api: MaxApi, to: string, postId: string)
   }
 }
 
-export function commentText(account: ResolvedMaxAccount, text: string) {
-  const formatted = toMaxMarkdown(text, { tableMode: resolveMaxTableMode(account.config) });
+export function commentText(
+  account: ResolvedMaxAccount,
+  text: string,
+  format: 'markdown' | 'html' = 'markdown',
+) {
+  const formatted =
+    format === 'html'
+      ? text
+      : toMaxMarkdown(text, { tableMode: resolveMaxTableMode(account.config) });
   if (!formatted.trim() || formatted.length > 4000)
     throw new Error('MAX comments require 1–4000 characters of text');
-  return { text: formatted, format: 'markdown' as const };
+  return { text: formatted, format };
 }
 
 /** Call only after verifying the post against the target. No /messages send fallback. */
@@ -63,8 +70,9 @@ export async function sendTextComment(
   postId: string,
   text: string,
   replyTo?: string | null,
+  format?: 'markdown' | 'html',
 ) {
-  const body: Parameters<MaxApi['sendComment']>[1] = commentText(account, text);
+  const body: Parameters<MaxApi['sendComment']>[1] = commentText(account, text, format);
   // A reply to the post itself is represented by the comment endpoint. A quoted
   // comment must resolve under *this* post, even for owner or unscoped calls.
   if (replyTo != null && replyTo !== postId) {
