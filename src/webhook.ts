@@ -132,6 +132,9 @@ export function maxUpdateDedupeKey(update: MaxUpdate): string | undefined {
 }
 
 function registryUpdateId(update: MaxUpdate): string | undefined {
+  // Since November 2026 bot_added no longer includes the inviter. A redelivery
+  // in the old shape must still identify the same chat membership change.
+  if (update.update_type === 'bot_added' && update.chat_id != null) return String(update.chat_id);
   const userId = update.user?.user_id ?? update.user_id;
   const parts = [update.chat_id, userId].filter((part) => part != null);
   return parts.length > 0 ? parts.join('/') : undefined;
