@@ -6,7 +6,7 @@ A channel plugin that connects an [OpenClaw](https://openclaw.ai) assistant to t
 
 It is for OpenClaw users who need their assistant reachable in MAX. You need a MAX bot token (bots are created by organisations on [business.max.ru](https://business.max.ru/self)) and an OpenClaw gateway you run yourself.
 
-Version 0.10.2. Changes: [CHANGELOG.md](https://github.com/aspalagin/openclaw-max/blob/main/CHANGELOG.md) (in Russian).
+Version 0.11.0. Changes: [CHANGELOG.md](https://github.com/aspalagin/openclaw-max/blob/main/CHANGELOG.md) (in Russian).
 
 ## Contents
 
@@ -164,7 +164,7 @@ The token can also come from `botToken` (a string or a [SecretRef](#secrets-and-
 - **Subscription:** one public URL per bot. A conflict or failed subscription lookup stops startup without deleting anything. Keep the existing secret, including generated account state. The subscription is checked every 12 minutes. Local locking cannot coordinate separate servers.
 - **Processing:** the HTTP handler checks the secret, the body and duplicates, records the event (see [Reliability](#reliability)) and answers; the agent runs in the account task — in order within a chat, up to 4 chats in parallel.
 - **Turning it on:** deploy the plugin and restart the gateway first, then add `webhookUrl` and restart again; check that the log shows `MAX webhook subscribed` and that a message reaches the agent.
-- **Switching modes:** stop the old receiver first. Before polling, verify ownership manually and remove only your own subscription.
+- **Switching modes:** stop the old receiver first. Set `transport: "polling"` and keep the previous `webhookUrl`, secret, account and state directory. Only a matching local receipt allows a single unsubscribe attempt with a read-back check. Without it, verify ownership manually. To switch back, stop polling and select `transport: "webhook"`.
 
 ### Long polling
 
@@ -389,6 +389,7 @@ From the MAX Bot API documentation:
 | Limit | Value |
 |---|---|
 | Message text | 4000 characters (the plugin splits longer text) |
+| All requests | 30 per second per token within one process, including retries and uploads. Button answers have priority. |
 | Sending | 2 messages per second per dialog, group or channel (the plugin queues sends) |
 | Editing | Only the bot's own messages. In dialogs: messages with an inline keyboard at any age, others within 7 days. In group chats and channels: any age. At most 2 edits per second per chat |
 | Deleting | The bot needs admin rights with permission to delete. In dialogs only the bot's own messages, in groups and channels any. At most 2 deletions per second per chat |
