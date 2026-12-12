@@ -244,6 +244,41 @@ describe('voice messages in mention-gated groups', () => {
     );
   });
 
+  it('counts preflight audio against the forward budget without trusting forwarded commands', async () => {
+    preflight.resolve.mockImplementation(transcribes('банзай, прочитай'));
+    const update = inGroup({ attachments: [VOICE] });
+    update.message!.link = {
+      type: 'forward',
+      sender: OUTSIDER,
+      message: { mid: 'mid.origin', text: '/think', attachments: [VOICE] },
+    };
+    await dispatchUpdate(update, makeOpts(PATTERNS, { mediaMaxCount: 1 }) as never);
+
+    expect(preflight.resolve).toHaveBeenCalledTimes(1);
+    expect(preflight.send).toHaveBeenCalledTimes(1);
+    expect(runtime.fetchRemoteMedia).toHaveBeenCalledTimes(1);
+    const [ctx] = runtime.dispatched;
+    expect(ctx.CommandBody).toBe('');
+    expect(ctx.CommandTurn).toBeUndefined();
+    expect(ctx.BodyForAgent).toContain('[Forwarded message from Oleg]\n/think');
+    expect(ctx.BodyForAgent).toContain('limit of 1 per message');
+    expect(ctx.media).toEqual([expect.objectContaining({ kind: 'audio', transcribed: true })]);
+  });
+
+  it('does not use a forwarded voice to wake the bot, even with a MAX mention transcript', async () => {
+    const update = inGroup({ text: '' });
+    update.message!.link = {
+      type: 'forward',
+      sender: OUTSIDER,
+      message: { mid: 'mid.origin', attachments: [{ ...VOICE, transcription: 'банзай' }] },
+    };
+    await dispatchUpdate(update, makeOpts() as never);
+    expect(runtime.fetchRemoteMedia).not.toHaveBeenCalled();
+    expect(preflight.resolve).not.toHaveBeenCalled();
+    expect(preflight.send).not.toHaveBeenCalled();
+    expect(runtime.dispatched).toHaveLength(0);
+  });
+
   it('drops a voice message whose transcript has no mention', async () => {
     preflight.resolve.mockImplementation(transcribes('просто разговор'));
 

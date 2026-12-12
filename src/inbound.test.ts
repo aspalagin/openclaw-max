@@ -11,6 +11,7 @@ import { Readable } from 'node:stream';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { MaxApi, type MaxUpdate } from './api.js';
+import * as menus from './command-menu.js';
 import { dispatchUpdate } from './dispatch.js';
 import { setMaxRuntime } from './runtime.js';
 import { runWithMaxTurnAdoption } from './turn-adoption.js';
@@ -109,6 +110,92 @@ function forwardLink(message: Record<string, unknown>, sender: unknown = AUTHOR)
     message: { mid: 'mid.orig', seq: 1, ...message },
   };
 }
+
+describe('inbound addresses and command gates', () => {
+  let runtime: ReturnType<typeof makeRuntime>;
+
+  beforeEach(() => {
+    runtime = makeRuntime();
+    setMaxRuntime(runtime.core as never);
+  });
+
+  it('binds a DM to the sender, not the dialog or the forwarded author', async () => {
+    await dispatchUpdate(
+      created({ body: null, link: forwardLink({ text: '/think' }) }),
+      makeOpts() as never,
+    );
+    expect(runtime.core.channel.routing.resolveAgentRoute).toHaveBeenCalledWith(
+      expect.objectContaining({ peer: { kind: 'direct', id: '1001' } }),
+    );
+    expect(runtime.dispatched[0]).toMatchObject({
+      SessionKey: 'agent:main:max:direct:1001',
+      SenderId: '1001',
+      From: 'max:1001',
+      To: 'max:5005',
+      OriginatingTo: 'max:5005',
+      CommandBody: '',
+      MessageSid: 'link_5005_1790000000000_mid.orig',
+    });
+  });
+
+  it('pairs by user_id even when chat_id is allowed, before loading own or forwarded files', async () => {
+    const upsertPairingRequest = vi.fn(async () => ({ created: false }));
+    Object.assign(runtime.core.channel.pairing, { upsertPairingRequest });
+    await dispatchUpdate(
+      created({
+        body: { mid: 'mid.pair', attachments: [IMAGE] },
+        link: forwardLink({ attachments: [IMAGE] }),
+      }),
+      makeOpts({ dmPolicy: 'pairing', allowFrom: [DIALOG.chat_id] }) as never,
+    );
+    expect(upsertPairingRequest).toHaveBeenCalledWith({
+      channel: 'max',
+      accountId: 'default',
+      id: '1001',
+      meta: { name: 'Anna' },
+    });
+    expect(runtime.fetchRemoteMedia).not.toHaveBeenCalled();
+    expect(runtime.core.channel.session.resolveStorePath).not.toHaveBeenCalled();
+    expect(runtime.dispatched).toHaveLength(0);
+  });
+
+  it('answers a stale menu press without recording a turn or dispatching it', async () => {
+    const menu = vi.spyOn(menus, 'resolveMaxCommandMenu').mockResolvedValue({ kind: 'stale' });
+    const opts = makeOpts();
+    const answerCallback = vi.fn(async () => undefined);
+    Object.assign(opts.api, { answerCallback });
+    try {
+      await dispatchUpdate(
+        {
+          ...created({ body: { mid: 'mid.menu', text: 'Choose' } }),
+          update_type: 'message_callback',
+          callback: {
+            callback_id: 'cb.1',
+            user: SENDER,
+            timestamp: 1790000000000,
+            payload: 'mxcmd1:/think old',
+          },
+        },
+        opts as never,
+      );
+      expect(menu).toHaveBeenCalledWith(
+        expect.objectContaining({
+          text: '/think old',
+          press: true,
+          sessionKey: 'agent:main:max:direct:1001',
+          ctx: expect.objectContaining({ To: 'max:5005', SenderId: '1001', MessageSid: 'cb.1' }),
+        }),
+      );
+      expect(answerCallback).toHaveBeenCalledWith('cb.1', {
+        notification: expect.stringContaining('out of date'),
+      });
+      expect(runtime.core.channel.session.recordSessionMetaFromInbound).not.toHaveBeenCalled();
+      expect(runtime.dispatched).toHaveLength(0);
+    } finally {
+      menu.mockRestore();
+    }
+  });
+});
 
 describe('channel comments', () => {
   const recipient = { chat_type: 'channel', chat_id: -7007, post_id: 'mid.Abc' };
@@ -227,6 +314,30 @@ describe('channel comments', () => {
       });
     },
   );
+
+  it('keeps a bare slash command in the post session instead of opening a chat menu', async () => {
+    const menu = vi.spyOn(menus, 'resolveMaxCommandMenu').mockResolvedValue({ kind: 'dispatch' });
+    try {
+      await dispatchUpdate(
+        comment({ body: { ...body, text: '/think' } }),
+        options({ groups: { '-7007': { requireMention: false } } }) as never,
+      );
+      expect(menu).not.toHaveBeenCalled();
+      const sessionKey = 'agent:main:max:group:-7007:post:6d69642e416263';
+      expect(runtime.dispatched[0]).toMatchObject({
+        CommandTurn: { kind: 'text-slash', body: '/think' },
+        SessionKey: sessionKey,
+        MessageThreadId: 'mid.Abc',
+        ChatId: '-7007',
+        To: 'max:-7007',
+      });
+      expect(runtime.core.channel.session.recordSessionMetaFromInbound).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionKey }),
+      );
+    } finally {
+      menu.mockRestore();
+    }
+  });
 
   it('does not send to the feed when posting a comment fails', async () => {
     vi.mocked(global.fetch).mockRejectedValue(new Error('comment send failed'));
