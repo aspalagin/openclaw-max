@@ -28,7 +28,7 @@ export function detectMaxMediaType(mediaPath: string): 'image' | 'video' | 'audi
 /** Images and videos per message (docs «Медиафайлы»: up to 12 in total). */
 export const MAX_VISUAL_MEDIA_PER_MESSAGE = 12;
 
-const DEFAULT_MEDIA_MAX_BYTES = 20 * 1024 * 1024;
+export const DEFAULT_MEDIA_MAX_BYTES = 20 * 1024 * 1024;
 
 /**
  * Host media access for local files, as core hands it to message actions and

@@ -13,6 +13,7 @@ import { normalizeAccountId } from 'openclaw/plugin-sdk/core';
 import { admitMaxDmUser, admitMaxGroupMessage, type MaxAdmission } from './access-policy.js';
 import type { ResolvedMaxAccount } from './accounts.js';
 import { MaxApi, MaxApiError } from './api.js';
+import { parseMaxTarget, stripMaxPrefix } from './outbound/target.js';
 import { isChatNotFound } from './send.js';
 import type { MaxMessage } from './types.js';
 
@@ -142,7 +143,7 @@ export async function assertCommentAuthorInScope(
   if (
     account.config.actionScope === 'off' ||
     ctx.senderIsOwner === true ||
-    currentMaxChatForAccount(ctx, account) === to.trim().replace(/^max:/, '')
+    currentMaxChatForAccount(ctx, account) === stripMaxPrefix(to.trim())
   )
     return;
   const comment = await api.getCommentById(postId, commentId);
@@ -195,7 +196,7 @@ function readCurrentMaxChatId(ctx: ChannelMessageActionContext): string | undefi
   if (tool.currentChannelProvider && tool.currentChannelProvider !== 'max') return undefined;
   const raw = tool.currentChannelId?.trim() || tool.currentMessagingTarget?.trim();
   if (!raw || (!tool.currentChannelProvider && !raw.startsWith('max:'))) return undefined;
-  const id = raw.replace(/^max:/, '');
+  const id = stripMaxPrefix(raw);
   return /^-?\d+$/.test(id) ? id : undefined;
 }
 
@@ -255,14 +256,14 @@ async function locateActionChat(
     const message = await api.getMessageById(target.messageId);
     return { chat: chatOfMessage(message), authorId: message.sender?.user_id };
   }
-  const to = target.to.trim().replace(/^max:/, '');
-  if (to.startsWith('user:')) {
-    const userId = Number(to.slice(5));
+  const recipient = parseMaxTarget(target.to);
+  if ('user_id' in recipient) {
+    const userId = recipient.user_id;
     if (!Number.isFinite(userId)) throw new Error(`invalid MAX target: ${target.to}`);
     return { chat: { kind: 'dialog', userId } };
   }
-  const chatId = Number(to);
-  if (!to || !Number.isFinite(chatId)) throw new Error(`invalid MAX target: ${target.to}`);
+  const chatId = recipient.chat_id;
+  if (!Number.isFinite(chatId)) throw new Error(`invalid MAX target: ${target.to}`);
   return { chat: chatId < 0 ? { kind: 'group', chatId } : { kind: 'unknown', chatId } };
 }
 

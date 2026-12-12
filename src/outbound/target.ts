@@ -1,5 +1,10 @@
 import type { MaxApi } from '../api.js';
 
+/** Strip only the provider prefix, never the explicit user: discriminator. */
+export function stripMaxPrefix(to: string): string {
+  return to.startsWith('max:') ? to.slice(4) : to;
+}
+
 /** Send target: numeric chat id, or an explicit user id (user:<id> targets). */
 export type MaxSendTarget = { chat_id: number } | { user_id: number };
 
@@ -13,9 +18,8 @@ export type MaxSendTarget = { chat_id: number } | { user_id: number };
  * `chat.not.found` live. Address groups by chat_id (from bot_added), users by
  * "user:<id>".
  */
-export async function resolveMaxTarget(_api: MaxApi, to: string): Promise<MaxSendTarget> {
-  let normalized = to.trim();
-  if (normalized.startsWith('max:')) normalized = normalized.slice(4);
+export function parseMaxTarget(to: string): MaxSendTarget {
+  const normalized = stripMaxPrefix(to.trim());
 
   if (normalized.startsWith('user:')) {
     const userId = Number(normalized.slice(5));
@@ -36,4 +40,9 @@ export async function resolveMaxTarget(_api: MaxApi, to: string): Promise<MaxSen
   }
 
   throw new Error(`Invalid MAX target: ${to}`);
+}
+
+/** Retain the public async signature. Target resolution does not require a lookup. */
+export async function resolveMaxTarget(_api: MaxApi, to: string): Promise<MaxSendTarget> {
+  return parseMaxTarget(to);
 }

@@ -1,5 +1,5 @@
 import { resolveMaxAccount } from '../accounts.js';
-import { type MaxApi, type MaxNewMessageBody, type MaxSendResult } from '../api.js';
+import type { MaxApi, MaxNewMessageBody, MaxSendResult } from '../api.js';
 import { confirmedMaxMessageId } from '../delivery-confirmation.js';
 import type { MaxSendOptions } from './body.js';
 import { isChatNotFound } from './refusals.js';
