@@ -82,7 +82,8 @@ export interface MaxAccountConfig {
   streaming?: Record<string, unknown>;
   /**
    * Message-tool actions; false turns one off (createActionGate). The schema
-   * also accepts legacy policy strings, which leave the action on.
+   * also accepts legacy policy strings, which leave the action on. Exception:
+   * admin requires an explicit true on this bot, never an inherited value.
    */
   actions?: Record<string, boolean | undefined>;
 }
@@ -395,9 +396,17 @@ export function readMaxAccount(params: {
         channelConfig: section,
         accountConfig: raw,
         omitKeys: [...MAX_ACCOUNT_OWN_KEYS],
+        nestedObjectKeys: ['actions'],
       }),
       enabled: section.enabled !== false && raw.enabled !== false,
     } as MaxAccountConfig;
+
+    if (
+      accountConfig.actions?.admin &&
+      (raw.actions as MaxAccountConfig['actions'])?.admin !== true
+    ) {
+      accountConfig.actions = { ...accountConfig.actions, admin: false };
+    }
 
     const botToken = readSecretOption(
       cfg,

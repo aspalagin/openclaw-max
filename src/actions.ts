@@ -11,11 +11,20 @@ import { jsonResult } from 'openclaw/plugin-sdk/tool-results';
 import { listMaxAccountIds, resolveMaxAccount } from './accounts.js';
 import { assertMaxActionInScope, currentMaxChatForAccount } from './action-scope.js';
 import { assertCommentFields, resolveCommentPost } from './comments.js';
+import {
+  accessFields,
+  adminActions,
+  assertReadScope,
+  maxChatId,
+  readActions,
+} from './outbound/access-params.js';
+import { handleAdminAction } from './outbound/action-admin.js';
 import { handleCommentAction } from './outbound/action-comments.js';
 import { handleEditAction } from './outbound/action-edit.js';
 import { MAX_MEDIA_TOOL_SCHEMA, assertMaxPresentationOptions } from './outbound/action-options.js';
 import { mediaSourceParams, readTargetParam } from './outbound/action-params.js';
 import { assertMaxActionEnabled, checkedDeliveryPin } from './outbound/action-policy.js';
+import { handleForward, handleReadAction } from './outbound/action-read.js';
 import { handleSendAction } from './outbound/action-send.js';
 import { stripMaxPrefix } from './outbound/target.js';
 import { deleteMaxMessage, pinMaxMessage, unpinMaxMessage } from './send.js';
@@ -28,7 +37,6 @@ function listEnabledAccounts(cfg: OpenClawConfig) {
 }
 
 const MAX_MESSAGE_ACTIONS = [
-  'read',
   'send',
   'edit',
   'delete',
@@ -39,15 +47,39 @@ const MAX_MESSAGE_ACTIONS = [
 ] as const;
 
 export const maxMessageActions: ChannelMessageActionAdapter = {
-  describeMessageTool: ({ cfg, accountId }) => {
+  describeMessageTool: ({ cfg, accountId, senderIsOwner }) => {
     const accounts = listEnabledAccounts(cfg);
     if (accounts.length === 0) {
       return null;
     }
     // channels.max.actions.<action>: false hides the action from the tool.
-    const gate = createActionGate(resolveMaxAccount({ cfg, accountId }).config.actions);
+    const account = resolveMaxAccount({ cfg, accountId });
+    const gate = createActionGate(account.config.actions);
+    // Some hosts (2026.12.9) build a shared schema without a sender. Never
+    // infer authority here: execution requires the trusted true bit separately.
+    const admin =
+      senderIsOwner !== false &&
+      account.enabled &&
+      !!account.token &&
+      account.config.actions?.admin === true;
+    const canForward = gate('forward') && gate('send') && gate('sendAttachment') && gate('read');
+    const reads = gate('read')
+      ? readActions.filter(
+          (name) =>
+            gate(name) &&
+            (senderIsOwner !== false || (name !== 'member-info' && name !== 'role-info')),
+        )
+      : [];
     return {
-      actions: MAX_MESSAGE_ACTIONS.filter((name) => gate(name)),
+      actions: [...MAX_MESSAGE_ACTIONS, ...reads, ...(admin ? adminActions : [])].filter((name) =>
+        gate(name),
+      ),
+      schema: [
+        {
+          visibility: 'all-configured',
+          properties: accessFields(reads, canForward, admin),
+        },
+      ],
       // presentation → inline keyboard + MAX markdown (presentation.ts);
       // delivery-pin → PUT /chats/{chatId}/pin on the sent message, only
       // while the pin action is on (it gates every pin).
@@ -66,6 +98,7 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
   // checked here first, then core delivers the payload unchanged. Any other
   // send declines (null) and keeps the handleAction path, which checks them.
   prepareSendPayload: async ({ ctx, to, payload, replyToId, threadId }) => {
+    if (ctx.params.maxForward != null) throw new Error('MAX forwards require sendAttachment');
     const account = resolveMaxAccount({ cfg: ctx.cfg, accountId: ctx.accountId });
     const postId = resolveCommentPost(ctx, account, to);
     if (threadId != null || postId) {
@@ -121,6 +154,7 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
     if (!account.token) {
       throw new Error('MAX bot token not configured');
     }
+    if (!account.enabled) throw new Error('MAX account is disabled');
     assertMaxActionEnabled(account, action);
     if (
       (params.maxForward != null || !['send', 'sendAttachment', 'edit'].includes(action)) &&
@@ -129,14 +163,26 @@ export const maxMessageActions: ChannelMessageActionAdapter = {
       throw new Error('Unsupported MAX media options for this action');
 
     const target = readTargetParam(params, false);
+    if (params.maxForward != null && action !== 'sendAttachment')
+      throw new Error('MAX forwards require sendAttachment');
     const postId = resolveCommentPost(ctx, account, target);
     if (postId) {
       const to = target ?? currentMaxChatForAccount(ctx, account);
       if (!to) throw new Error('MAX comments require a target channel');
+      if (action === 'read') assertReadScope(ctx, account, maxChatId(to), postId);
       return handleCommentAction(ctx, account, postId, to);
     }
-    if (action === 'read') throw new Error('MAX read requires a channel post threadId');
     const requireTarget = () => stripMaxPrefix(target ?? readTargetParam(params)!);
+    if (readActions.some((name) => name === action)) {
+      return handleReadAction(
+        ctx,
+        account,
+        target ?? currentMaxChatForAccount(ctx, account) ?? requireTarget(),
+      );
+    }
+    if (adminActions.some((name) => name === action))
+      return handleAdminAction(ctx, account, requireTarget());
+    if (params.maxForward != null) return handleForward(ctx, account, requireTarget());
     if (action === 'send' || action === 'sticker' || action === 'sendAttachment') {
       return handleSendAction(ctx, account, requireTarget());
     }

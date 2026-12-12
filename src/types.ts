@@ -215,6 +215,23 @@ export interface MaxChatMember {
   permissions?: string[] | null;
 }
 
+export interface MaxMembersPage {
+  members: MaxChatMember[];
+  marker?: number | null;
+}
+
+export interface MaxModifyMembersResult extends MaxSimpleResult {
+  failed_user_ids?: number[] | null;
+  failed_user_details?: { error_code: string; user_ids: number[] }[] | null;
+}
+
+export interface MaxChatPatch {
+  title?: string;
+  description?: string;
+  icon?: { token: string };
+  notify?: boolean;
+}
+
 /** GET /videos/{videoToken} — playback info; urls may be null while processing. */
 export interface MaxVideoInfo {
   token?: string;
