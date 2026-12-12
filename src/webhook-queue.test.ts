@@ -448,6 +448,113 @@ describe('durable webhook queue', () => {
     hang.resolve();
   });
 
+  it.each(['queue-cap-old', 'queue-cap-new'] as const)(
+    'awaits %s after deferral, records the reason and never replays the loss',
+    async (reason) => {
+      const opts = { accountId: 'drop', dir: journalDir() };
+      const journal = await openMaxUpdateJournal(opts);
+      const queue = createMaxWebhookUpdateQueue({ ...opts, journal });
+      await queue.admit(makeMsgUpdate(1, 'private-mid'), 'k1');
+      await queue.admit(makeMsgUpdate(1, 'next'), 'k2');
+      const complete = vi.spyOn(journal, 'complete');
+      const stop = new AbortController();
+      const onWarn = vi.fn();
+      const onError = vi.fn();
+      const seen: Array<string | undefined> = [];
+      let lifecycle: ReturnType<typeof maxTurnAdoptionReplyOptions>['turnAdoptionLifecycle'];
+      const done = queue.consume({
+        abortSignal: stop.signal,
+        onWarn,
+        onError,
+        dispatch: async (u) => {
+          seen.push(midOf(u));
+          if (midOf(u) === 'next') return;
+          lifecycle = maxTurnAdoptionReplyOptions().turnAdoptionLifecycle;
+          lifecycle?.onDeferred?.(); // SDK returns now but decides later
+        },
+      });
+      await vi.waitFor(() => expect(lifecycle).toBeDefined());
+      await tick();
+      expect(seen).toEqual(['private-mid']);
+      expect(complete).not.toHaveBeenCalled();
+      await lifecycle?.onDropped?.(reason);
+      const saved = JSON.parse(readFileSync(join(opts.dir, 'completed.json'), 'utf8'));
+      expect(saved.dropped).toEqual({ k1: reason });
+      lifecycle?.onAbandoned?.();
+      await lifecycle?.onAdopted();
+      await vi.waitFor(() => expect(seen).toEqual(['private-mid', 'next']));
+      stop.abort();
+      await done;
+      expect(complete).toHaveBeenCalledTimes(2);
+      expect(onWarn).toHaveBeenCalledWith(expect.stringContaining(reason));
+      expect(String(onWarn.mock.calls)).not.toContain('private-mid');
+      expect(onError).not.toHaveBeenCalled();
+      restartProcess();
+      const next = createMaxWebhookUpdateQueue({
+        ...opts,
+        journal: await openMaxUpdateJournal(opts),
+      });
+      expect((await next.recover()).recovered).toBe(0);
+      expect(await next.admit(makeMsgUpdate(1, 'private-mid'), 'k1')).toBe('duplicate');
+      next.close();
+    },
+  );
+
+  it('hands the cancelled deferred head back before later updates in the same process', async () => {
+    const opts = { accountId: 'cancel', dir: journalDir() };
+    const journal = await openMaxUpdateJournal(opts);
+    const queue = createMaxWebhookUpdateQueue({ ...opts, journal });
+    await queue.admit(makeMsgUpdate(1, 'first'), 'k1');
+    await queue.admit(makeMsgUpdate(1, 'second'), 'k2');
+    const stop = new AbortController();
+    let lifecycle: ReturnType<typeof maxTurnAdoptionReplyOptions>['turnAdoptionLifecycle'];
+    const done = queue.consume({
+      abortSignal: stop.signal,
+      onError: vi.fn(),
+      dispatch: async () => {
+        lifecycle = maxTurnAdoptionReplyOptions().turnAdoptionLifecycle;
+        lifecycle?.onDeferred?.();
+      },
+    });
+    await vi.waitFor(() => expect(lifecycle?.abortSignal).toBe(stop.signal));
+    stop.abort();
+    await done;
+    // Late callbacks from the cancelled attempt cannot claim the handed-back row.
+    await lifecycle?.onAdopted();
+    expect(journal.hasCompleted('k1')).toBe(false);
+    const next = createMaxWebhookUpdateQueue({ ...opts, journal });
+    expect((await next.recover()).recovered).toBe(0);
+    expect(await drain(next, 2)).toEqual(['first', 'second']);
+  });
+
+  it('returns a pre-adoption cancellation after the stop grace period ahead of the waiting successor', async () => {
+    const accountId = 'late-cancel';
+    const journal = await openMaxUpdateJournal({ accountId, dir: journalDir() });
+    const first = createMaxWebhookUpdateQueue({ accountId, journal, stopGraceMs: 1 });
+    await first.admit(makeMsgUpdate(1, 'cancelled'), 'k1');
+    await first.admit(makeMsgUpdate(1, 'next'), 'k2');
+    const started = deferred();
+    const gate = deferred();
+    const stop = new AbortController();
+    const done = first.consume({
+      dispatch: async () => {
+        started.resolve();
+        await gate.promise;
+        stop.signal.throwIfAborted();
+      },
+      abortSignal: stop.signal,
+      onError: vi.fn(),
+    });
+    await started.promise;
+    stop.abort();
+    await done;
+    const next = createMaxWebhookUpdateQueue({ accountId, journal });
+    await next.recover();
+    const seen = drain(next, 2);
+    gate.resolve();
+    expect(await seen).toEqual(['cancelled', 'next']);
+  });
+
   it('keeps an entry dispatching in a stopped task out of the next task of the same process', async () => {
     const dir = journalDir();
     const journal = await openMaxUpdateJournal({ accountId: 'd6', dir });
@@ -540,6 +647,42 @@ describe('gateway drain refusal', () => {
     controller.abort();
     await consumer;
   });
+
+  it.each(['abandoned', 'queue-cap'] as const)(
+    'retries %s before the next update in that chat, not in other chats',
+    async (outcome) => {
+      const opts = { accountId: 'refused', dir: journalDir() };
+      const journal = await openMaxUpdateJournal(opts);
+      const queue = createMaxWebhookUpdateQueue({ ...opts, journal });
+      await queue.admit(makeMsgUpdate(1, 'head'), 'k1');
+      await queue.admit(makeMsgUpdate(1, 'tail'), 'k2');
+      await queue.admit(makeMsgUpdate(2, 'independent'), 'k3');
+      const seen: Array<string | undefined> = [];
+      const stop = new AbortController();
+      vi.useFakeTimers();
+      const done = queue.consume({
+        abortSignal: stop.signal,
+        onError: vi.fn(),
+        dispatch: async (u) => {
+          seen.push(midOf(u));
+          if (seen.length !== 1) return;
+          const lifecycle = maxTurnAdoptionReplyOptions().turnAdoptionLifecycle;
+          lifecycle?.onDeferred?.();
+          if (outcome === 'abandoned') lifecycle?.onAbandoned?.();
+          else await lifecycle?.onDropped?.('queue-cap');
+          lifecycle?.onSettled?.();
+        },
+      });
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(seen).toEqual(['head', 'independent']);
+      expect(journal.hasCompleted('k1')).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.waitFor(() => expect(seen).toEqual(['head', 'independent', 'head', 'tail']));
+      stop.abort();
+      await done;
+      expect(pendingRows(opts.dir)).toEqual([]);
+    },
+  );
 
   it('keeps a refused update on disk when the channel stops during the pause; the next process handles it', async () => {
     const dir = journalDir();
