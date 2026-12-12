@@ -24,7 +24,7 @@
     "url": "https://github.com/aspalagin"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=24.16.0 <25 || >=26.1.0"
   },
   "type": "module",
   "main": "./dist/index.js",
@@ -37,7 +37,7 @@
     "url": "https://github.com/aspalagin/openclaw-max/issues"
   },
   "scripts": {
-    "build": "rm -rf dist-ts dist/src && tsc --noEmit false --noEmitOnError false --outDir dist-ts && mkdir -p dist/src && cp dist-ts/index.js dist-ts/setup-entry.js dist-ts/secret-contract-api.js dist/ && cp dist-ts/src/*.js dist/src/ && rm -f dist/src/*.test.js dist/src/test-setup.js",
+    "build": "rm -rf dist-ts dist && tsc -p tsconfig.build.json && mkdir dist && cp dist-ts/index.js dist-ts/setup-entry.js dist-ts/secret-contract-api.js dist/ && cp -R dist-ts/src dist/",
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src/",
@@ -48,14 +48,18 @@
     "test:watch": "vitest",
     "test:api": "node --input-type=module ./scripts/test-api.mjs",
     "check:cycles": "node scripts/check-cycles.mjs",
+    "test:packaging": "node --test scripts/packaging.test.mjs",
     "schema:update": "node scripts/update-schema.mjs"
   },
   "files": [
     "dist/",
-    "src/",
-    "!src/**/*.test.ts",
-    "!src/test-setup.ts",
-    "!src/__fixtures__/",
+    "!dist/**/*.{test,spec}.js",
+    "!dist/**/test-setup.js",
+    "!dist/**/{__fixtures__,fixtures,__tests__,tests,test}/**",
+    "src/**/*.ts",
+    "!src/**/*.{test,spec}.ts",
+    "!src/**/test-setup.ts",
+    "!src/**/{__fixtures__,fixtures,__tests__,tests,test}/**",
     "assets/icon.png",
     "openclaw.plugin.json",
     "README.md",
