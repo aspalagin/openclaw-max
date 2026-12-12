@@ -68,8 +68,8 @@ export async function resolveMaxWebhookSecret(
     return validate(fromFile, 'webhookSecretFile');
   }
 
-  state ??= new MaxStateStore(account.accountId);
-  const { webhookSecret: stored } = await state.load();
+  const store = state ?? new MaxStateStore(account.accountId);
+  const { webhookSecret: stored } = await store.load();
   const known = typeof stored === 'string' && MAX_WEBHOOK_SECRET_PATTERN.test(stored);
   if (!known && !allowGenerate)
     throw new Error(
@@ -77,7 +77,7 @@ export async function resolveMaxWebhookSecret(
     );
   const secret = known ? stored : generateWebhookSecret();
   try {
-    await state.ensureWebhookSecret(secret);
+    await store.ensureWebhookSecret(secret);
   } catch {
     throw new Error('MAX cannot persist or verify webhook secret; check the state directory');
   }
