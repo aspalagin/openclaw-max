@@ -16,14 +16,9 @@ import {
   type MaxVisibleDelivery,
   toMaxDeliveryError,
 } from './delivery-outcome.js';
-import { resolveMaxTableMode, toMaxMarkdown } from './format.js';
-import {
-  isMaxPinEnabled,
-  MAX_PIN_DISABLED,
-  readMaxDeliveryPin,
-  resolveMaxTextChunkLimit,
-} from './presentation.js';
-import { getMaxRuntime } from './runtime.js';
+import { chunkMaxReply, maxTextParts, prepareMaxContent } from './outbound/content.js';
+import { maxMediaBytes, maxMediaUrls } from './outbound/media-policy.js';
+import { isMaxPinEnabled, MAX_PIN_DISABLED, readMaxDeliveryPin } from './presentation.js';
 import {
   answerMaxCallback,
   type MaxLocalMediaAccess,
@@ -82,12 +77,7 @@ export async function deliverMaxCommentReply(params: {
   ) {
     return { visibleReplySent: false, suppression: { reason: 'channel_transform' } };
   }
-  const text = getMaxRuntime().channel.text;
-  const chunks = text.chunkMarkdownTextWithMode(
-    payload.text,
-    resolveMaxTextChunkLimit(config, account.accountId),
-    text.resolveChunkMode(config, 'max', account.accountId),
-  );
+  const chunks = chunkMaxReply(config, account, payload.text);
   const visible: MaxVisibleDelivery = { texts: [], messageIds: [] };
   const { disableLinkPreview } = resolveMaxSendFlags(account.config, {
     channelData: payload.channelData,
@@ -143,15 +133,7 @@ export async function deliverMaxReply(params: {
   kind?: 'tool' | 'block' | 'final';
 }) {
   const { payload, account, chatId, config, log, statusSink } = params;
-  const core = getMaxRuntime();
-  // MAX dialect and tables (markdown.tables) before chunking: a table becomes
-  // bullets or one code block, and the chunks are measured as sent.
-  const replyText = payload.text
-    ? toMaxMarkdown(payload.text, { tableMode: resolveMaxTableMode(account.config) })
-    : payload.text;
-  const buttons = readMaxChannelButtons(payload.channelData);
-  // channelData.max (notify, silent, disableLinkPreview) beats the account defaults.
-  const sendOptions = resolveMaxSendFlags(account.config, { channelData: payload.channelData });
+  const { text: replyText, buttons, flags: sendOptions } = prepareMaxContent(account, payload);
   // Tool summaries (verbose mode) quote paths and file names MAX would preview
   // as links (`notes.md` reads as a domain); an explicit disableLinkPreview wins.
   if (params.kind === 'tool' && sendOptions.disableLinkPreview === undefined) {
@@ -220,17 +202,15 @@ export async function deliverMaxReply(params: {
     statusSink?.({ lastOutboundAt: Date.now() });
   };
 
-  if (answersCallback) {
-    // The text went with the callback answer.
-  } else if (replyText) {
-    const chunkLimit = resolveMaxTextChunkLimit(config, account.accountId);
-    const chunkMode = core.channel.text.resolveChunkMode(config, 'max', account.accountId);
-    const chunks = core.channel.text.chunkMarkdownTextWithMode(replyText, chunkLimit, chunkMode);
-
-    for (let index = 0; index < chunks.length; index += 1) {
-      const chunk = chunks[index];
-      const chunkButtons = index === chunks.length - 1 ? buttons : undefined;
-      if (index === 0 && draftMid && params.draft) {
+  if (!answersCallback && (replyText || buttons?.length)) {
+    for (const { text: chunk, buttons: chunkButtons, first } of maxTextParts(
+      config,
+      account,
+      replyText,
+      buttons,
+      'reply',
+    )) {
+      if (first && draftMid && params.draft) {
         // The draft becomes the first chunk. If MAX refuses that edit, the
         // stale partial draft is deleted and the answer goes as new messages.
         if (await params.draft.finalize(chunk, chunkButtons)) {
@@ -251,21 +231,10 @@ export async function deliverMaxReply(params: {
         break;
       }
     }
-  } else if (buttons?.length) {
-    try {
-      await sendTextMessage('', buttons);
-    } catch (err: unknown) {
-      logSendFailure(account, log, 'send', err);
-      failure = { err };
-    }
   }
 
   // Media URLs — upload and send
-  const mediaList = payload.mediaUrls?.length
-    ? payload.mediaUrls
-    : payload.mediaUrl
-      ? [payload.mediaUrl]
-      : [];
+  const mediaList = maxMediaUrls(payload);
 
   // Images/videos go as albums (up to 12 per message); public https image
   // links are sent by URL, other remote media is downloaded (SSRF-guarded)
@@ -280,7 +249,7 @@ export async function deliverMaxReply(params: {
     const sent = await sendMaxMediaGroup(chatId, '', mediaList, {
       token: account.token,
       replyToMessageId: params.replyToId,
-      mediaMaxBytes: (account.config.mediaMaxMb ?? 20) * 1024 * 1024,
+      mediaMaxBytes: maxMediaBytes(account),
       localMedia: params.localMedia,
       asVoice,
       ...sendOptions,

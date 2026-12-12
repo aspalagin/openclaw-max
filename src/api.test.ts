@@ -115,6 +115,7 @@ describe('MaxApi', () => {
         expect.stringContaining('/messages'),
         expect.objectContaining({
           method: 'POST',
+          redirect: 'error',
           headers: expect.objectContaining({
             Authorization: MOCK_TOKEN,
             'Content-Type': 'application/json',
@@ -672,6 +673,19 @@ describe('MaxApi', () => {
       );
     });
 
+    it('does not replay a one-shot DELETE when fetch rejects a redirect', async () => {
+      const once = new MaxApi({ token: MOCK_TOKEN, baseUrl: MOCK_BASE_URL, retryAttempts: 1 });
+      const redirectError = new TypeError('fetch failed');
+      global.fetch = vi.fn().mockRejectedValue(redirectError);
+
+      await expect(once.unsubscribe('https://example.com/webhook')).rejects.toBe(redirectError);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(global.fetch).toHaveBeenCalledWith(
+        expect.stringContaining('/subscriptions'),
+        expect.objectContaining({ method: 'DELETE', redirect: 'error' }),
+      );
+    });
+
     it('should get subscriptions list', async () => {
       const mockSubs = {
         subscriptions: [{ url: 'https://example.com/webhook', time: Date.now() }],
@@ -684,6 +698,7 @@ describe('MaxApi', () => {
 
       const result = await api.getSubscriptions();
       expect(result.subscriptions).toHaveLength(1);
+      expect(vi.mocked(global.fetch).mock.calls[0]?.[1]).not.toHaveProperty('redirect');
     });
   });
 

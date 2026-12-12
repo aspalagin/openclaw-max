@@ -12,6 +12,7 @@ import { maxTurnAdoptionReplyOptions } from './turn-adoption.js';
 import type * as UpdateJournal from './update-journal.js';
 import { openMaxUpdateJournal, resetMaxUpdateJournalsForTest } from './update-journal.js';
 import { maxUpdateDedupeKey } from './webhook.js';
+import { createMaxWebhookUpdateQueue, resetMaxWebhookHandoversForTest } from './webhook-queue.js';
 
 const dispatchCalls = vi.hoisted(() => ({ fn: undefined as undefined | ((u: unknown) => void) }));
 const journalMode = vi.hoisted(() => ({ unavailable: false }));
@@ -228,6 +229,7 @@ describe('polling across a restart', () => {
 
   afterEach(() => {
     dispatchCalls.fn = undefined;
+    resetMaxWebhookHandoversForTest();
     resetMaxUpdateJournalsForTest();
   });
 
@@ -256,6 +258,64 @@ describe('polling across a restart', () => {
     expect(dispatched).toEqual(['p1', 'p2', 'p3']);
     await second.state.flush();
     expect(second.state.marker).toBe(42);
+  });
+
+  it('skips a policy drop after a restart but replays the following abandoned update first', async () => {
+    const accountId = 'drop-restart';
+    const batch = { updates: [msg('lost'), msg('retry'), msg('last')], marker: 19 };
+    const seen: Array<string | undefined> = [];
+    const first = run(accountId, [batch]);
+    dispatchCalls.fn = async (u) => {
+      const mid = (u as MaxUpdate).message?.body?.mid;
+      seen.push(mid);
+      const lifecycle = maxTurnAdoptionReplyOptions().turnAdoptionLifecycle;
+      if (mid === 'lost') {
+        await lifecycle?.onDropped?.('queue-cap-new');
+        lifecycle?.onAbandoned?.(); // not a second decision
+      } else {
+        lifecycle?.onAbandoned?.();
+        first.abort.abort();
+      }
+    };
+    await first.done;
+    await first.state.flush();
+    expect(first.state.marker).toBeUndefined();
+    expect(first.log.warn).toHaveBeenCalledWith(expect.stringContaining('queue-cap-new'));
+    expect(first.log.error).not.toHaveBeenCalled();
+    resetMaxUpdateJournalsForTest();
+    dispatchCalls.fn = (u) => seen.push((u as MaxUpdate).message?.body?.mid);
+    const second = run(accountId, [batch]);
+    await vi.waitFor(() => expect(second.getUpdates).toHaveBeenCalledTimes(2));
+    second.abort.abort();
+    await second.done;
+    await second.state.flush();
+    expect(seen).toEqual(['lost', 'retry', 'retry', 'last']);
+    expect(second.state.marker).toBe(19);
+  });
+
+  it('releases cancelled webhook leftovers for a same-process restart before polling', async () => {
+    const accountId = 'webhook-aborted';
+    const journal = await openMaxUpdateJournal({ accountId });
+    const queue = createMaxWebhookUpdateQueue({ accountId, journal });
+    await queue.admit(msg('w1'), 'kw1');
+    await queue.admit(msg('w2'), 'kw2');
+    queue.close(); // same-process switch to polling; the handover still owns both rows
+    const seen: Array<string | undefined> = [];
+    const first = run(accountId, []);
+    dispatchCalls.fn = (u) => {
+      seen.push((u as MaxUpdate).message?.body?.mid);
+      first.abort.abort();
+      first.abort.signal.throwIfAborted();
+    };
+    await first.done;
+    expect(first.getUpdates).not.toHaveBeenCalled();
+    expect(first.log.error).not.toHaveBeenCalled();
+    dispatchCalls.fn = (u) => seen.push((u as MaxUpdate).message?.body?.mid);
+    const second = run(accountId, [{ updates: [msg('p1')], marker: 20 }]);
+    await vi.waitFor(() => expect(second.getUpdates).toHaveBeenCalledTimes(2));
+    second.abort.abort();
+    await second.done;
+    expect(seen).toEqual(['w1', 'w1', 'w2', 'p1']);
   });
 
   it('does not replay an update whose turn core adopted before a crash', async () => {

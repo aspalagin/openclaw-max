@@ -13,8 +13,7 @@
  */
 
 import type { MaxUpdate } from './api.js';
-import { isMaxGatewayDrainingError, waitForMaxDrainRetry } from './gateway-drain.js';
-import { runWithMaxTurnAdoption } from './turn-adoption.js';
+import { dispatchMaxUpdate } from './turn-adoption.js';
 import type { MaxJournalEntry, MaxUpdateJournal } from './update-journal.js';
 
 /** Updates handled at once across chats; one chat is always sequential. */
@@ -76,11 +75,8 @@ export function maxWebhookUpdateLane(update: MaxUpdate): string {
   return String(update.message?.recipient?.chat_id ?? update.chat_id ?? 'global');
 }
 
-/**
- * An update in memory; `entry` is its journal row when the queue is durable,
- * `refusals` counts core's refusals of it while the gateway drains.
- */
-type QueuedUpdate = { update: MaxUpdate; entry?: MaxJournalEntry; refusals?: number };
+/** In durable mode, the accepted update travels with its pending journal row. */
+type QueuedUpdate = { update: MaxUpdate; entry?: MaxJournalEntry };
 
 type Handover = { updates: QueuedUpdate[]; settled: Promise<void> };
 
@@ -90,8 +86,31 @@ type Handover = { updates: QueuedUpdate[]; settled: Promise<void> };
  * task of the same account in this process picks them up.
  */
 const handovers = new Map<string, Handover>();
+type Enqueue = (item: QueuedUpdate, first?: boolean) => void;
 /** Open queues per account: a stopping task hands leftovers to an overlapping successor. */
-const openQueues = new Map<string, Set<(item: QueuedUpdate) => void>>();
+const openQueues = new Map<string, Set<Enqueue>>();
+
+/**
+ * A stopped webhook consumer may own rows in a same-process handover.
+ * Polling has no webhook inbox: give those rows back to readPending(), which
+ * also orders them against older rows on disk. Do not steal a live queue.
+ */
+export async function releaseWebhookRowsForPolling(
+  accountId: string,
+  journal: MaxUpdateJournal,
+  abortSignal: AbortSignal,
+): Promise<void> {
+  const previous = handovers.get(accountId);
+  if (!previous || abortSignal.aborted) return;
+  await waitAtMost(previous.settled, MAX_WEBHOOK_HANDOVER_WAIT_MS, abortSignal);
+  if (abortSignal.aborted || handovers.get(accountId) !== previous) return;
+  previous.updates = previous.updates.filter(({ entry }) => {
+    if (!entry) return true;
+    journal.release(entry);
+    return false;
+  });
+  if (!previous.updates.length) handovers.delete(accountId);
+}
 
 export type MaxWebhookUpdateQueue = {
   /**
@@ -157,18 +176,21 @@ export function createMaxWebhookUpdateQueue(params: {
   let wake: (() => void) | undefined;
   let warn: ((message: string) => void) | undefined = params.onWarn;
 
-  const enqueue = (item: QueuedUpdate): void => {
+  const enqueue: Enqueue = (item, first = false) => {
     if (closed) {
-      // Route still selected this target while the task was stopping.
-      const successor = [...siblings].at(-1);
-      if (successor) return successor(item);
+      // The old siblings set can already have been removed from the map.
+      // A late route or cancellation must reach the current successor.
+      const successor = [...(openQueues.get(accountId) ?? [])].at(-1);
+      if (successor) return successor(item, first);
       const handover = handovers.get(accountId);
-      if (handover) handover.updates.push(item);
-      else handovers.set(accountId, { updates: [item], settled: Promise.resolve() });
+      if (!handover) handovers.set(accountId, { updates: [item], settled: Promise.resolve() });
+      else if (first) handover.updates.unshift(item);
+      else handover.updates.push(item);
       return;
     }
     pending += 1;
-    inbox.push(item);
+    if (first) inbox.unshift(item);
+    else inbox.push(item);
     wake?.();
   };
   const siblings = openQueues.get(accountId) ?? new Set();
@@ -237,7 +259,7 @@ export function createMaxWebhookUpdateQueue(params: {
   };
 
   /** Stop accepting and pass undispatched updates (lanes first, then inbox) on. */
-  const close = (fromLanes: QueuedUpdate[], settled: Promise<void>): void => {
+  const close = (fromLanes: QueuedUpdate[], settled?: Promise<void>): void => {
     if (closed) return;
     closed = true;
     wake = undefined;
@@ -248,7 +270,18 @@ export function createMaxWebhookUpdateQueue(params: {
     const leftover = [...fromLanes, ...inbox];
     inbox.length = 0;
     pending = 0;
-    if (leftover.length === 0) return;
+    if (leftover.length === 0) {
+      // Even with an empty inbox a cancelled head can still come back.
+      if (settled && !siblings.size && !handovers.has(accountId)) {
+        const barrier: Handover = { updates: [], settled };
+        handovers.set(accountId, barrier);
+        void settled.then(() => {
+          if (handovers.get(accountId) === barrier && !barrier.updates.length)
+            handovers.delete(accountId);
+        });
+      }
+      return;
+    }
     const successor = [...siblings].at(-1);
     if (successor) {
       // A newer task of this account is already consuming: queue there.
@@ -259,7 +292,10 @@ export function createMaxWebhookUpdateQueue(params: {
       return;
     }
     const late = handovers.get(accountId)?.updates ?? [];
-    handovers.set(accountId, { updates: [...leftover, ...late], settled });
+    handovers.set(accountId, {
+      updates: [...leftover, ...late],
+      settled: settled ?? Promise.resolve(),
+    });
     warn?.(
       `[${accountId}] MAX webhook stopped with ${leftover.length} update(s) not dispatched; handed over to the next start`,
     );
@@ -286,15 +322,6 @@ export function createMaxWebhookUpdateQueue(params: {
       if (!active.has(lane) && !ready.includes(lane)) ready.push(lane);
     };
 
-    /** Back to the head of its lane, ahead of the chat's later updates; after the stop, passed on. */
-    const requeueFirst = (lane: string, item: QueuedUpdate): void => {
-      if (closed) return enqueue(item);
-      pending += 1;
-      const queued = lanes.get(lane);
-      if (queued) queued.unshift(item);
-      else lanes.set(lane, [item]);
-    };
-
     const runLane = async (lane: string): Promise<void> => {
       try {
         for (;;) {
@@ -303,39 +330,22 @@ export function createMaxWebhookUpdateQueue(params: {
           if (!item) return;
           pending -= 1;
           const { entry } = item;
-          let completion: Promise<void> | undefined;
-          // At core's turn adoption (core then owns crash recovery) or when the
-          // dispatch returns, whichever is first. A failed turn is not replayed.
-          const complete = (): Promise<void> =>
-            (completion ??= entry && journal ? journal.complete(entry) : Promise.resolve());
-          try {
-            await (entry
-              ? runWithMaxTurnAdoption(complete, () => dispatch(item.update))
-              : dispatch(item.update));
-            if (item.refusals) {
-              onInfo?.(
-                `[${accountId}] MAX webhook: ${item.update.update_type} accepted after ${item.refusals} refusal(s) of the draining gateway`,
-              );
-            }
-          } catch (err) {
-            // Refused by the draining gateway before core adopted the turn: the
-            // turn never started. The update stays at the head of its chat and
-            // is retried after a pause; a stop meanwhile hands it over with the
-            // leftovers and its journal row stays on disk for the next process.
-            if (entry && !completion && isMaxGatewayDrainingError(err)) {
-              item.refusals = (item.refusals ?? 0) + 1;
-              if (item.refusals === 1) {
-                warn?.(
-                  `[${accountId}] MAX webhook: the gateway is draining and refused ${item.update.update_type}; kept queued, retried until accepted or the channel stops (then after the restart)`,
-                );
-              }
-              requeueFirst(lane, item);
-              await waitForMaxDrainRetry(item.refusals, abortSignal);
-              continue;
-            }
-            onError(err, item.update);
+          const handled = await dispatchMaxUpdate({
+            label: `[${accountId}] MAX webhook: ${item.update.update_type}`,
+            dispatch: () => dispatch(item.update),
+            complete: entry && journal ? (reason) => journal.complete(entry, reason) : undefined,
+            abortSignal,
+            onError: (err) => onError(err, item.update),
+            onWarn: warn,
+            onInfo,
+          });
+          if (!handled) {
+            // Return the cancelled head before its successors, even if the
+            // dispatch outlived the stop grace period and close already ran.
+            if (closed) enqueue(item, true);
+            else lanes.get(lane)?.unshift(item);
+            return;
           }
-          await complete();
         }
       } finally {
         active.delete(lane);
@@ -380,16 +390,18 @@ export function createMaxWebhookUpdateQueue(params: {
       }
     } finally {
       abortSignal.removeEventListener('abort', onAbort);
+      // Give cancelled dispatches time to return their rows to the front of
+      // their lanes before passing the remaining work to a successor.
+      const settled = Promise.allSettled([...inflight]).then(() => undefined);
+      await waitAtMost(settled, stopGraceMs);
       const leftover: QueuedUpdate[] = [];
       for (const queued of lanes.values()) leftover.push(...queued);
       lanes.clear();
-      const settled = Promise.allSettled([...inflight]).then(() => undefined);
-      close(leftover, settled);
-      await waitAtMost(settled, stopGraceMs);
+      close(leftover, inflight.size > 0 ? settled : undefined);
     }
   };
 
-  return { admit, push, recover, consume, close: () => close([], Promise.resolve()) };
+  return { admit, push, recover, consume, close: () => close([]) };
 }
 
 /** Resolves when `promise` settles, `ms` elapse or `signal` aborts — whichever is first. */

@@ -14,6 +14,7 @@ import {
   recoverMaxMessageByTimestamp,
 } from './inbound.js';
 import type { MaxMonitorOptions } from './monitor-types.js';
+import { deferMaxRecoveredReceipt } from './turn-adoption.js';
 import { maxUpdateDedupeKey } from './webhook.js';
 
 /** mark_seen vanished from current MAX docs; keep behind config (default on). */
@@ -76,11 +77,13 @@ export async function dispatchUpdate(update: MaxUpdate, opts: MaxMonitorOptions)
           addedAt: Date.now(),
         });
       }
-      try {
-        await processIncomingMessage(message, update.user_locale, opts);
-      } finally {
-        if (recoveredKey) await opts.journal?.remember(recoveredKey);
-      }
+      const { journal } = opts;
+      const deferred =
+        recoveredKey &&
+        journal &&
+        deferMaxRecoveredReceipt((reason) => journal.remember(recoveredKey, reason));
+      await processIncomingMessage(message, update.user_locale, opts);
+      if (recoveredKey && !deferred) await journal?.remember(recoveredKey);
       break;
     }
 

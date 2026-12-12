@@ -45,7 +45,15 @@ export type MaxJournalEntry = {
   update: MaxUpdate;
 };
 
-type CompletedFile = { v: 1; keys: Record<string, number> };
+export type MaxQueueDropReason = 'queue-cap-old' | 'queue-cap-new';
+
+// v1 readers use only keys (including dropped keys). Keep the reason alongside
+// the existing tombstone, only on policy drops, with exactly the same retention.
+type CompletedFile = {
+  v: 1;
+  keys: Record<string, number>;
+  dropped?: Record<string, MaxQueueDropReason>;
+};
 
 export function resolveMaxJournalDir(accountId: string): string {
   const safeId = accountId.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -96,6 +104,7 @@ export class MaxUpdateJournal {
   private readonly completedMaxEntries: number;
   /** Dedupe key → completion time, oldest first. */
   private readonly completed = new Map<string, number>();
+  private readonly dropped = new Map<string, MaxQueueDropReason>();
   /** Entries this process holds (queued or dispatching): recovery skips them. */
   private readonly owned = new Set<string>();
   /** Keys of entries still on disk. */
@@ -128,7 +137,11 @@ export class MaxUpdateJournal {
     const entries = Object.entries(keys)
       .filter((entry): entry is [string, number] => typeof entry[1] === 'number')
       .sort((a, b) => a[1] - b[1]);
-    for (const [key, at] of entries) this.completed.set(key, at);
+    for (const [key, at] of entries) {
+      this.completed.set(key, at);
+      const reason = value?.dropped?.[key];
+      if (reason === 'queue-cap-old' || reason === 'queue-cap-new') this.dropped.set(key, reason);
+    }
     this.pruneCompleted();
   }
 
@@ -185,10 +198,25 @@ export class MaxUpdateJournal {
       if (this.owned.has(seq)) continue;
       const file = this.entryPath(seq);
       const { value } = await readJsonFileWithFallback<unknown>(file, null);
+      // A concurrent recovery may have claimed this row during the read.
+      if (this.owned.has(seq)) continue;
       if (!isJournalEntry(value, seq)) {
         unreadable += 1;
         await fs.rm(file, { force: true }).catch(() => undefined);
         continue;
+      }
+      // Crash between saving the tombstone and unlinking the pending row.
+      // Do not replay it, nor extend retention by remembering it again.
+      if (value.key && this.hasCompleted(value.key)) {
+        await this.removeHandledEntry(value);
+        continue;
+      }
+      // Continue after recovered rows even on a same-tick restart or a clock
+      // rollback. Otherwise the next admission can overwrite a pending file.
+      const [ms, counter] = seq.split('-').map(Number);
+      if (ms > this.lastSeqMs || (ms === this.lastSeqMs && counter > this.seqCounter)) {
+        this.lastSeqMs = ms;
+        this.seqCounter = counter;
       }
       this.owned.add(seq);
       if (value.key) this.pendingKeys.add(value.key);
@@ -202,8 +230,12 @@ export class MaxUpdateJournal {
    * delete the entry. A failed tombstone write is logged, the entry is still
    * deleted — replaying a handled update on every start would be worse.
    */
-  async complete(entry: MaxJournalEntry): Promise<void> {
-    if (entry.key) await this.remember(entry.key);
+  async complete(entry: MaxJournalEntry, reason?: MaxQueueDropReason): Promise<void> {
+    if (entry.key) await this.remember(entry.key, reason);
+    await this.removeHandledEntry(entry);
+  }
+
+  private async removeHandledEntry(entry: MaxJournalEntry): Promise<void> {
     try {
       await fs.rm(this.entryPath(entry.seq), { force: true });
     } catch (err) {
@@ -219,7 +251,9 @@ export class MaxUpdateJournal {
   }
 
   /** Record a handled update's key (polling uses this without an entry). */
-  async remember(key: string): Promise<void> {
+  async remember(key: string, reason?: MaxQueueDropReason): Promise<void> {
+    if (reason) this.dropped.set(key, reason);
+    else this.dropped.delete(key);
     this.completed.delete(key);
     this.completed.set(key, this.now());
     this.pruneCompleted();
@@ -235,6 +269,7 @@ export class MaxUpdateJournal {
     for (const [key, at] of this.completed) {
       if (at > cutoff && this.completed.size <= this.completedMaxEntries) break;
       this.completed.delete(key);
+      this.dropped.delete(key);
     }
   }
 
@@ -246,6 +281,7 @@ export class MaxUpdateJournal {
       .then(async () => {
         this.scheduledWrite = undefined;
         const file: CompletedFile = { v: 1, keys: Object.fromEntries(this.completed) };
+        if (this.dropped.size) file.dropped = Object.fromEntries(this.dropped);
         await writeJsonFileAtomically(path.join(this.dir, COMPLETED_FILE), file);
       });
     this.scheduledWrite = write;

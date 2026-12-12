@@ -38,6 +38,13 @@ async function withLease(key: string, label: string, run: () => Promise<void>): 
   }
 }
 
+export function withMaxWebhookUrlLease(
+  canonicalUrl: string,
+  run: () => Promise<void>,
+): Promise<void> {
+  return withLease('url:' + canonicalUrl, 'webhook URL', run);
+}
+
 /** A bot cannot run two transports; two different bots cannot claim one public URL. */
 export async function withMaxConsumerLease(
   botUserId: number,
@@ -45,6 +52,6 @@ export async function withMaxConsumerLease(
   run: () => Promise<void>,
 ): Promise<void> {
   await withLease('bot:' + botUserId, 'bot', () =>
-    canonicalUrl ? withLease('url:' + canonicalUrl, 'webhook URL', run) : run(),
+    canonicalUrl ? withMaxWebhookUrlLease(canonicalUrl, run) : run(),
   );
 }

@@ -60,9 +60,12 @@ async function runUntil(
   controller: AbortController,
   ready: () => void,
 ): Promise<void> {
-  await vi.waitFor(ready);
-  controller.abort();
-  await start;
+  try {
+    await vi.waitFor(ready);
+  } finally {
+    controller.abort();
+    await start;
+  }
 }
 
 afterEach(() => resetMaxWebhookHandoversForTest());
@@ -153,7 +156,9 @@ describe('webhook mode lifecycle', () => {
       registerWebhookRoute: registerWebhookRoute as never,
     });
 
-    await runUntil(start, controller, () => expect(api.subscribe).toHaveBeenCalled());
+    await runUntil(start, controller, () =>
+      expect(statuses.some((s) => s.connected === true && s.lifecycle === 'ready')).toBe(true),
+    );
 
     expect(api.getUpdates).not.toHaveBeenCalled();
     expect(registerWebhookRoute).toHaveBeenCalledTimes(1);
@@ -185,7 +190,6 @@ describe('webhook mode lifecycle', () => {
 
     // Health: webhook mode never publishes a transport-activity timestamp.
     expect(statuses[0]).toMatchObject({ mode: 'webhook', lastTransportActivityAt: null });
-    expect(statuses.some((s) => s.connected === true && s.lifecycle === 'ready')).toBe(true);
     expect(statuses.every((s) => s.lastTransportActivityAt == null)).toBe(true);
   });
 
@@ -225,8 +229,6 @@ describe('webhook mode lifecycle', () => {
       statusSink: (patch) => statuses.push(patch),
       registerWebhookRoute: (() => () => {}) as never,
     });
-    await vi.waitFor(() => expect(api.subscribe).toHaveBeenCalled());
-
     const { Readable } = await import('node:stream');
     const body = JSON.stringify({ update_type: 'dialog_cleared', timestamp: 9, chat_id: 1 });
     const req = Object.assign(Readable.from([body]), {
@@ -236,12 +238,19 @@ describe('webhook mode lifecycle', () => {
       socket: { destroyed: false, writableEnded: false },
     });
     const res = { statusCode: 0, setHeader: vi.fn(), end: vi.fn() };
-    expect(await handleMaxWebhookRequest(req as never, res as never)).toBe(true);
-    expect(res.statusCode).toBe(200);
-    expect(statuses.some((s) => s.lastEventAt != null && s.mode === 'webhook')).toBe(true);
-
-    controller.abort();
-    await start;
+    try {
+      // The route accepts updates during startup, but only records lastEventAt once ready.
+      await vi.waitFor(() =>
+        expect(statuses.some((s) => s.connected === true && s.lifecycle === 'ready')).toBe(true),
+      );
+      expect(api.subscribe).toHaveBeenCalled();
+      expect(await handleMaxWebhookRequest(req as never, res as never)).toBe(true);
+      expect(res.statusCode).toBe(200);
+      expect(statuses.some((s) => s.lastEventAt != null && s.mode === 'webhook')).toBe(true);
+    } finally {
+      controller.abort();
+      await start;
+    }
 
     // After stop the path is no longer served.
     const req2 = Object.assign(Readable.from([body]), {

@@ -58,6 +58,19 @@ describe('MaxUpdateJournal', () => {
     expect(entries.map((e) => e.key)).toEqual(['m1', 'm2', 'm3']);
   });
 
+  it('never overwrites recovered rows when the clock has not advanced at restart', async () => {
+    const options = { accountId: 'clock', dir: freshDir(), now: () => 1_000 };
+    const first = await openMaxUpdateJournal(options);
+    await first.append(update('first'), 'k1');
+    restart();
+    const second = await openMaxUpdateJournal(options);
+    await second.readPending();
+    await second.append(update('second'), 'k2');
+    restart();
+    const third = await openMaxUpdateJournal(options);
+    expect((await third.readPending()).entries.map((entry) => entry.key)).toEqual(['k1', 'k2']);
+  });
+
   it('deletes a completed entry and rejects its key after a restart until the TTL ends', async () => {
     const dir = freshDir();
     let now = 1_000_000;
@@ -78,6 +91,50 @@ describe('MaxUpdateJournal', () => {
     expect((await again.readPending()).entries).toEqual([]);
     now += 60_001;
     expect(again.isDuplicate('k1')).toBe(false);
+  });
+
+  it('honors a v1 tombstone left beside a pending row by a crash, without refreshing it', async () => {
+    const dir = freshDir();
+    const options = { accountId: 'v1', dir, now: () => 1_000 };
+    const journal = await openMaxUpdateJournal(options);
+    await journal.append(update('already-handled'), 'k1');
+    await journal.append(update('next'), 'k2');
+    const file = path.join(dir, 'completed.json');
+    const legacy = { v: 1, keys: { k1: 500 } };
+    writeFileSync(file, JSON.stringify(legacy));
+    restart();
+    const after = await openMaxUpdateJournal(options);
+    const { entries, unreadable } = await after.readPending();
+    expect(entries.map((entry) => entry.key)).toEqual(['k2']);
+    expect(unreadable).toBe(0);
+    expect((await fs.readdir(dir)).filter((name) => name.startsWith('u-'))).toHaveLength(1);
+    expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual(legacy);
+  });
+
+  it('preserves the v1 key timestamps and prunes drop reasons with their tombstones', async () => {
+    const dir = freshDir();
+    let now = 100;
+    const options = { accountId: 'drops', dir, now: () => now++, completedMaxEntries: 2 };
+    const journal = await openMaxUpdateJournal(options);
+    const saved = () =>
+      fs.readFile(path.join(dir, 'completed.json'), 'utf8').then((s) => JSON.parse(s));
+    await journal.remember('k1', 'queue-cap-old');
+    const first = await saved();
+    expect(first).toEqual({
+      v: 1,
+      keys: { k1: expect.any(Number) },
+      dropped: { k1: 'queue-cap-old' },
+    });
+    restart();
+    const after = await openMaxUpdateJournal(options);
+    expect(after.hasCompleted('k1')).toBe(true);
+    await after.remember('k2');
+    expect((await saved()).dropped).toEqual(first.dropped);
+    await after.remember('k3');
+    expect(await saved()).toEqual({
+      v: 1,
+      keys: { k2: expect.any(Number), k3: expect.any(Number) },
+    });
   });
 
   it('keeps at most completedMaxEntries keys, dropping the oldest', async () => {

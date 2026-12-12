@@ -13,27 +13,81 @@ import {
   sleepWithAbort,
 } from 'openclaw/plugin-sdk/runtime-env';
 
-import { MaxApiError, type MaxUpdate } from './api.js';
+import { type MaxApi, MaxApiError, type MaxUpdate } from './api.js';
+import { withMaxWebhookUrlLease } from './consumer-lease.js';
 import { dispatchUpdate } from './dispatch.js';
-import { isMaxGatewayDrainingError, waitForMaxDrainRetry } from './gateway-drain.js';
 import {
   MAX_SUBSCRIBED_UPDATE_TYPES,
   type MaxMonitorOptions,
   type MaxStatusPatch,
 } from './monitor-types.js';
-import { readMaxSubscriptions } from './subscription-guard.js';
-import { runWithMaxTurnAdoption } from './turn-adoption.js';
-import { type MaxUpdateJournal, openMaxUpdateJournal } from './update-journal.js';
-import { maxUpdateDedupeKey } from './webhook.js';
-import { resolveMaxEventMaxAgeMs, staleMaxUpdateAgeMs } from './webhook-queue.js';
+import { checkMaxPeers, readMaxSubscriptions } from './subscription-guard.js';
+import { removeOwnedMaxSubscription } from './subscription-owner.js';
+import { dispatchMaxUpdate } from './turn-adoption.js';
+import {
+  type MaxJournalEntry,
+  type MaxUpdateJournal,
+  openMaxUpdateJournal,
+} from './update-journal.js';
+import { canonicalMaxWebhookUrl, maxUpdateDedupeKey } from './webhook.js';
+import {
+  releaseWebhookRowsForPolling,
+  resolveMaxEventMaxAgeMs,
+  staleMaxUpdateAgeMs,
+} from './webhook-queue.js';
+import { resolveMaxWebhookSecret } from './webhook-secret.js';
 
-/** An active subscription blocks polling; absence of evidence is not permission to delete. */
-export async function assertMaxPollingAvailable(opts: MaxMonitorOptions): Promise<void> {
-  if ((await readMaxSubscriptions(opts.api)).length > 0) {
+export type MaxConsumerOptions = MaxMonitorOptions & {
+  /** Separate capability: the ordinary API client retries DELETE on network errors. */
+  unsubscribeOnce?: MaxApi['unsubscribe'];
+};
+
+/**
+ * A switch requires explicit polling AND the old URL and secret. Removing
+ * webhookUrl alone is not consent. An idle URL in a legacy polling config
+ * must not reserve another bot's public URL after the handoff.
+ */
+export async function assertMaxPollingAvailable(
+  opts: MaxConsumerOptions,
+  botUserId: number,
+): Promise<void> {
+  const { api, account, abortSignal, unsubscribeOnce, log } = opts;
+  const subscriptions = await readMaxSubscriptions(api);
+  if (subscriptions.length === 0 || abortSignal.aborted) return;
+  const rawUrl = account.config.webhookUrl?.trim();
+  if (
+    subscriptions.length !== 1 ||
+    account.config.transport !== 'polling' ||
+    !rawUrl ||
+    !unsubscribeOnce
+  ) {
     throw new Error(
-      'MAX active webhook blocks polling; verify subscription ownership before switching transport',
+      'MAX active webhook blocks polling; verify ownership and explicitly select polling with the previous webhookUrl',
     );
   }
+  const webhookUrl = canonicalMaxWebhookUrl(rawUrl);
+  const previous = subscriptions[0];
+  if (canonicalMaxWebhookUrl(previous.url) !== webhookUrl) {
+    throw new Error(
+      'MAX active webhook does not match the previous webhookUrl; refusing to remove it',
+    );
+  }
+  await withMaxWebhookUrlLease(webhookUrl, async () => {
+    await checkMaxPeers(opts, webhookUrl);
+    const secret = await resolveMaxWebhookSecret(account, opts.state, false);
+    await removeOwnedMaxSubscription({
+      api,
+      accountId: account.accountId,
+      botUserId,
+      webhookUrl,
+      secret,
+      previous,
+      abortSignal,
+      unsubscribeOnce,
+    });
+    if (!abortSignal.aborted)
+      log?.info(`[${account.accountId}] MAX verified webhook removal; switching to polling`);
+  });
 }
 
 /** Pause after failed polls: 2 s doubling up to 60 s, plus up to 20% jitter; a good poll resets it. */
@@ -85,98 +139,47 @@ async function openPollingJournal(opts: MaxMonitorOptions): Promise<MaxUpdateJou
   }
 }
 
-/**
- * One polled update: skip a handled or stale one, dispatch, remember it.
- * False when the channel stopped while the draining gateway refused it: not
- * handled, not remembered.
- */
+/** The current poll marker is held until the update (or recovered row) settles. */
 async function handlePolledUpdate(
   update: MaxUpdate,
   opts: MaxMonitorOptions,
   journal: MaxUpdateJournal | undefined,
   maxAgeMs: number,
+  entry?: MaxJournalEntry,
 ): Promise<boolean> {
   const { account, log } = opts;
-  const key = maxUpdateDedupeKey(update);
-  if (key && journal?.hasCompleted(key)) {
-    log?.debug?.(
-      `[${account.accountId}] MAX polling: ${update.update_type} already handled, skipped`,
-    );
+  const label = `[${account.accountId}] MAX polling: ${update.update_type}`;
+  const key = entry ? entry.key : maxUpdateDedupeKey(update);
+  if (!entry && key && journal?.hasCompleted(key)) {
+    log?.debug?.(`${label} already handled, skipped`);
     return true;
   }
-  let remembered: Promise<void> | undefined;
-  const remember = (): Promise<void> =>
-    (remembered ??= key && journal ? journal.remember(key) : Promise.resolve());
-  const staleMs = staleMaxUpdateAgeMs(update, maxAgeMs, Date.now());
+  const staleMs = staleMaxUpdateAgeMs(update, maxAgeMs, Date.now(), entry?.receivedAt);
   if (staleMs !== undefined) {
     log?.warn(
-      `[${account.accountId}] MAX polling: ${update.update_type} from ${Math.round(staleMs / 60_000)} min ago skipped (older than maxEventAgeMinutes)`,
+      `${label} from ${Math.round(staleMs / 60_000)} min ago skipped (older than maxEventAgeMinutes)`,
     );
-  } else {
-    try {
-      const durable = Boolean(key && journal);
-      const adopted = () => remembered !== undefined;
-      if (!(await dispatchThroughDrain(remember, adopted, update, opts, durable))) return false;
-    } catch (err) {
+    if (entry) await journal?.complete(entry);
+    else if (key) await journal?.remember(key);
+    return true;
+  }
+  return dispatchMaxUpdate({
+    label,
+    dispatch: () => dispatchUpdate(update, opts),
+    complete:
+      journal && entry
+        ? (reason) => journal.complete(entry, reason)
+        : journal && key
+          ? (reason) => journal.remember(key, reason)
+          : undefined,
+    abortSignal: opts.abortSignal,
+    onWarn: (message) => log?.warn(message),
+    onInfo: (message) => log?.info(message),
+    onError: (err) =>
       log?.error(
         `[${account.accountId}] Error dispatching update ${update.update_type}: ${String(err)}`,
-      );
-    }
-  }
-  await remember();
-  return true;
-}
-
-/**
- * Dispatch; with `durable`, `done` also runs at core's turn adoption. Core then
- * owns the turn and resumes it after a crash by itself: marking the update
- * handled only when the dispatch returns would replay it after the restart and
- * run the turn twice (see turn-adoption.ts).
- */
-function dispatchWithAdoption(
-  done: () => Promise<void>,
-  update: MaxUpdate,
-  opts: MaxMonitorOptions,
-  durable: boolean,
-): Promise<void> {
-  const dispatch = () => dispatchUpdate(update, opts);
-  return durable ? runWithMaxTurnAdoption(done, dispatch) : dispatch();
-}
-
-/**
- * dispatchWithAdoption, again after a pause while the draining gateway refuses
- * a durable update before core adopted its turn: the turn never started (see
- * gateway-drain.ts). False when the channel stopped first; other errors throw.
- */
-async function dispatchThroughDrain(
-  done: () => Promise<void>,
-  adopted: () => boolean,
-  update: MaxUpdate,
-  opts: MaxMonitorOptions,
-  durable: boolean,
-): Promise<boolean> {
-  const { account, log } = opts;
-  let refusals = 0;
-  for (;;) {
-    try {
-      await dispatchWithAdoption(done, update, opts, durable);
-      if (refusals > 0) {
-        log?.info(
-          `[${account.accountId}] MAX polling: ${update.update_type} accepted after ${refusals} refusal(s) of the draining gateway`,
-        );
-      }
-      return true;
-    } catch (err) {
-      if (!durable || adopted() || !isMaxGatewayDrainingError(err)) throw err;
-      refusals += 1;
-      if (refusals === 1) {
-        log?.warn(
-          `[${account.accountId}] MAX polling: the gateway is draining and refused ${update.update_type}; retried until accepted or the channel stops (then after the restart)`,
-        );
-      }
-      if (!(await waitForMaxDrainRetry(refusals, opts.abortSignal))) return false;
-    }
-  }
+      ),
+  });
 }
 
 /**
@@ -191,6 +194,8 @@ async function drainWebhookLeftovers(
   const { account, log } = opts;
   let pending;
   try {
+    await releaseWebhookRowsForPolling(account.accountId, journal, opts.abortSignal);
+    if (opts.abortSignal.aborted) return;
     pending = await journal.readPending();
   } catch (err) {
     log?.error(`[${account.accountId}] MAX update journal read failed: ${String(err)}`);
@@ -201,28 +206,12 @@ async function drainWebhookLeftovers(
     `[${account.accountId}] MAX polling: ${pending.entries.length} webhook update(s) accepted before the restart handled first, ${pending.unreadable} unreadable dropped`,
   );
   for (const entry of pending.entries) {
-    if (opts.abortSignal.aborted) {
+    if (
+      opts.abortSignal.aborted ||
+      !(await handlePolledUpdate(entry.update, opts, journal, maxAgeMs, entry))
+    ) {
       journal.release(entry);
-      continue;
     }
-    let completed: Promise<void> | undefined;
-    const complete = (): Promise<void> => (completed ??= journal.complete(entry));
-    const staleMs = staleMaxUpdateAgeMs(entry.update, maxAgeMs, Date.now(), entry.receivedAt);
-    if (staleMs === undefined) {
-      try {
-        const adopted = () => completed !== undefined;
-        if (!(await dispatchThroughDrain(complete, adopted, entry.update, opts, true))) {
-          // Stopped while the draining gateway refused it: the next start takes it.
-          journal.release(entry);
-          continue;
-        }
-      } catch (err) {
-        log?.error(
-          `[${account.accountId}] Error dispatching update ${entry.update.update_type}: ${String(err)}`,
-        );
-      }
-    }
-    await complete();
   }
 }
 

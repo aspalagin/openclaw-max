@@ -6,7 +6,7 @@ A channel plugin that connects an [OpenClaw](https://openclaw.ai) assistant to t
 
 It is for OpenClaw users who need their assistant reachable in MAX. You need a MAX bot token (bots are created by organisations on [business.max.ru](https://business.max.ru/self)) and an OpenClaw gateway you run yourself.
 
-Version 0.10.2. Changes: [CHANGELOG.md](https://github.com/aspalagin/openclaw-max/blob/main/CHANGELOG.md) (in Russian).
+Version 0.11.0. Changes: [CHANGELOG.md](https://github.com/aspalagin/openclaw-max/blob/main/CHANGELOG.md) (in Russian).
 
 ## Contents
 
@@ -164,7 +164,7 @@ The token can also come from `botToken` (a string or a [SecretRef](#secrets-and-
 - **Subscription:** one public URL per bot. A conflict or failed subscription lookup stops startup without deleting anything. Keep the existing secret, including generated account state. The subscription is checked every 12 minutes. Local locking cannot coordinate separate servers.
 - **Processing:** the HTTP handler checks the secret, the body and duplicates, records the event (see [Reliability](#reliability)) and answers; the agent runs in the account task — in order within a chat, up to 4 chats in parallel.
 - **Turning it on:** deploy the plugin and restart the gateway first, then add `webhookUrl` and restart again; check that the log shows `MAX webhook subscribed` and that a message reaches the agent.
-- **Switching modes:** stop the old receiver first. Before polling, verify ownership manually and remove only your own subscription.
+- **Switching modes:** stop the old receiver first. Set `transport: "polling"` and keep the previous `webhookUrl`, secret, account and state directory. Only a matching local receipt allows a single unsubscribe attempt with a read-back check. Without it, verify ownership manually. To switch back, stop polling and select `transport: "webhook"`.
 
 ### Long polling
 
@@ -373,11 +373,13 @@ The provider must exist in core's `secrets.providers`. The paths `channels.max.b
 
 - **Durable webhook queue.** Each accepted webhook event is written to `<stateDir>/max/inbox-<account>/` before MAX gets `200`. After a restart or crash, unprocessed events are handled first, in the original order within each chat. An event is finished once core has accepted the agent turn (core resumes an interrupted turn itself). If the event cannot be written or the queue is full (`webhookQueue.maxPending`), MAX gets `503` and retries later (`overflow: "drop"` acknowledges and drops instead). If the state directory is not writable, the queue falls back to memory with a warning. The SDK's own ingress queue is available only to bundled and official plugins in OpenClaw 2026.9.x, so the plugin keeps its own journal with the same contract.
 - **Deduplication.** Keys of handled events (`update_type:timestamp:mid`; for events without a message — the chat and user instead of `mid`) are kept for 24 hours, up to 5000, and survive restarts, so MAX redeliveries are dropped. Long polling uses the same keys and, like the webhook queue, marks an event handled once core has accepted its turn: after a restart or crash in the middle of a batch — even in the middle of a turn — handled events are not repeated, and core resumes an interrupted turn instead of it being started again.
+- **Deferred updates.** A retryable relinquishment is handled before later updates in the same chat. A stop leaves the journal row or polling marker pending. On SDKs with `onDropped`, terminal `queue-cap-old` and `queue-cap-new` decisions are recorded without replay. Older SDKs only signal abandonment. A recovered message ID is committed with its original event.
 - **Incomplete events.** MAX sometimes delivers a webhook `message_created` without the message itself (seen for large files: the event carries only `update_type`, `timestamp` and `user_locale`). The plugin looks for the user's message with the same `timestamp` among the 10 newest messages of at most three recently active direct dialogs (one `GET /messages` per dialog, 10 seconds in total) and handles it as usual. It is deduplicated under its real `mid`, so if MAX later delivers the full event there is no second turn. When nothing is found, a warning is logged. The dialogs come from the chat registry: a dialog is recorded with the first message of an admitted sender or with `bot_started`. A direct message without a sender, or without text, attachments and forwarded content (as seen for a forwarded large file), is read back by its `mid` (`GET /messages/{mid}`).
 - **Gateway shutdown.** While the gateway stops or restarts gracefully, core accepts no new agent turns, but the webhook and long polling keep receiving events. Such an event is not lost: the plugin keeps it queued and retries after 2, 5, 10 and then every 30 seconds, with the chat's later events waiting behind it. If the gateway stops first, the event stays in the journal on disk and is handled after the start (long polling also does not save the batch marker). A refusal after core has accepted the turn and other processing errors are not retried. With the queue in memory (`webhookQueue.mode: "memory"` or an unwritable state directory) such an event is still skipped with an error in the log.
 - **Event age.** Messages, edits, button presses and bot starts older than `maxEventAgeMinutes` (default 60) are skipped with a warning, so after a long outage the bot does not answer hours-old messages. Chat registry events are always processed.
 - **Delivery errors** are reported to core: nothing sent → the reply is not dispatched; part visible → partial delivery with the visible message ids. After a failed text chunk the rest is not sent.
 - **Long answers** are split at 4000 characters (or a lower `textChunkLimit`); with `streamMode: "partial"` the first chunk replaces the draft and the rest follow as new messages, buttons on the last one.
+- **Direct sends.** Long `sendText` messages are also split into chunks. The first chunk keeps the reply link and the last one gets the buttons. Tool-sent albums retain the keyboard. IDs are recorded in delivery order.
 - **Answers in several parts.** When core delivers an answer as several parts, only the first goes into the streaming draft or answers the button press (`POST /answers`); the other parts, and the blocks of `streamMode: "block"`, follow as new messages, so no part overwrites another.
 - **Streaming draft** (`streamMode: "partial"`). Draft updates are sent one at a time, so there is never a second draft; the final answer waits for a draft send already in flight. Tool output (verbose mode) goes as separate messages while the draft keeps streaming. A draft that did not become the answer — `NO_REPLY`, `/stop`, a reply via the `message` tool, or an answer of media only — is deleted at the end of the turn; after a processing error it stays.
 - **Delivery:** a timeout, invalid response or missing `mid` does not prove rejection. Check the chat before resending. Partial deliveries retain confirmed IDs. Explicit `429` and `attachment.not.ready` refusals allow bounded retries without uploading again.
@@ -389,6 +391,7 @@ From the MAX Bot API documentation:
 | Limit | Value |
 |---|---|
 | Message text | 4000 characters (the plugin splits longer text) |
+| All requests | 30 per second per token within one process, including retries and uploads. Button answers have priority. |
 | Sending | 2 messages per second per dialog, group or channel (the plugin queues sends) |
 | Editing | Only the bot's own messages. In dialogs: messages with an inline keyboard at any age, others within 7 days. In group chats and channels: any age. At most 2 edits per second per chat |
 | Deleting | The bot needs admin rights with permission to delete. In dialogs only the bot's own messages, in groups and channels any. At most 2 deletions per second per chat |

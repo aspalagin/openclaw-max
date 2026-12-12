@@ -13,7 +13,11 @@
 
 import { withMaxConsumerLease } from './consumer-lease.js';
 import type { MaxMonitorOptions } from './monitor-types.js';
-import { assertMaxPollingAvailable, startMaxPollingLoop } from './polling.js';
+import {
+  assertMaxPollingAvailable,
+  type MaxConsumerOptions,
+  startMaxPollingLoop,
+} from './polling.js';
 import { MaxStateStore } from './state.js';
 import { checkMaxPeers, maxWebhookUrl, requireMaxBotId } from './subscription-guard.js';
 import { startMaxWebhook } from './webhook-runner.js';
@@ -27,7 +31,7 @@ export {
   resolveMaxTransport,
 } from './monitor-types.js';
 
-export async function startMaxPolling(opts: MaxMonitorOptions): Promise<void> {
+export async function startMaxPolling(opts: MaxConsumerOptions): Promise<void> {
   const { account, api, abortSignal, log } = opts;
   if (abortSignal.aborted) return;
   const url = maxWebhookUrl(opts);
@@ -53,7 +57,7 @@ export async function startMaxPolling(opts: MaxMonitorOptions): Promise<void> {
     if (url) {
       await startMaxWebhook(opts, botId, url, () => registerCommands(opts));
     } else {
-      await assertMaxPollingAvailable(opts);
+      await assertMaxPollingAvailable(opts, botId);
       await registerCommands(opts);
       if (!abortSignal.aborted) await startMaxPollingLoop(opts);
     }
