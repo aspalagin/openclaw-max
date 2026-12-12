@@ -60,6 +60,28 @@ type RegisteredTarget = MaxWebhookTarget & { seen: Map<string, true> };
 
 const webhookTargets = new Map<string, RegisteredTarget[]>();
 
+/** URL handles host case, punycode, dot segments and the default HTTPS port. */
+export function canonicalMaxWebhookUrl(raw: string): string {
+  const invalid = new Error(
+    'MAX webhookUrl must be an HTTPS URL on port 443 without credentials or fragment',
+  );
+  if (typeof raw !== 'string' || !/^https:\/\/[^/?#@]+(?:[/?]|$)/i.test(raw) || /[\s\\#]/.test(raw))
+    throw invalid;
+  const url = URL.parse(raw);
+  if (
+    !url ||
+    url.protocol !== 'https:' ||
+    !url.hostname ||
+    url.port ||
+    url.username ||
+    url.password
+  )
+    throw invalid;
+  url.hostname = url.hostname.replace(/\.$/, '');
+  if (!url.hostname || url.hostname === '.') throw invalid;
+  return url.href;
+}
+
 export function resolveMaxWebhookPath(webhookPath?: string, webhookUrl?: string): string {
   return (
     resolveWebhookPath({ webhookPath, webhookUrl, defaultPath: DEFAULT_MAX_WEBHOOK_PATH }) ??
@@ -69,6 +91,9 @@ export function resolveMaxWebhookPath(webhookPath?: string, webhookUrl?: string)
 
 export function registerMaxWebhookTarget(target: MaxWebhookTarget): () => void {
   const key = normalizeWebhookPath(target.path);
+  if (target.secret && webhookTargets.get(key)?.some((other) => other.secret === target.secret)) {
+    throw new Error('MAX accounts sharing a webhook path require distinct secrets');
+  }
   const normalizedTarget: RegisteredTarget = { ...target, path: key, seen: new Map() };
   webhookTargets.set(key, [...(webhookTargets.get(key) ?? []), normalizedTarget]);
 
@@ -85,6 +110,8 @@ export function registerMaxWebhookTarget(target: MaxWebhookTarget): () => void {
   };
 }
 
+const sharedRoutes = new Map<string, { users: number; unregister: () => void }>();
+
 export type RegisterMaxWebhookRoute = typeof registerPluginHttpRoute;
 
 /**
@@ -98,18 +125,34 @@ export function registerMaxWebhookRoute(params: {
   register?: RegisterMaxWebhookRoute;
 }): () => void {
   const register = params.register ?? registerPluginHttpRoute;
-  return register({
-    path: normalizeWebhookPath(params.path),
-    auth: 'plugin',
-    match: 'exact',
-    pluginId: MAX_PLUGIN_ID,
-    source: MAX_WEBHOOK_ROUTE_SOURCE,
-    accountId: params.accountId,
-    replaceExisting: true,
-    throwOnFailure: true,
-    log: params.log,
-    handler: handleMaxWebhookRequest,
-  });
+  const path = normalizeWebhookPath(params.path);
+  let route = sharedRoutes.get(path);
+  if (!route) {
+    const unregister = register({
+      path,
+      auth: 'plugin',
+      match: 'exact',
+      pluginId: MAX_PLUGIN_ID,
+      source: MAX_WEBHOOK_ROUTE_SOURCE,
+      accountId: params.accountId,
+      replaceExisting: true,
+      throwOnFailure: true,
+      log: params.log,
+      handler: handleMaxWebhookRequest,
+    });
+    route = { users: 0, unregister };
+    sharedRoutes.set(path, route);
+  }
+  route.users++;
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    if (--route.users === 0) {
+      sharedRoutes.delete(path);
+      route.unregister();
+    }
+  };
 }
 
 /**
@@ -132,6 +175,9 @@ export function maxUpdateDedupeKey(update: MaxUpdate): string | undefined {
 }
 
 function registryUpdateId(update: MaxUpdate): string | undefined {
+  // Since November 2026 bot_added no longer includes the inviter. A redelivery
+  // in the old shape must still identify the same chat membership change.
+  if (update.update_type === 'bot_added' && update.chat_id != null) return String(update.chat_id);
   const userId = update.user?.user_id ?? update.user_id;
   const parts = [update.chat_id, userId].filter((part) => part != null);
   return parts.length > 0 ? parts.join('/') : undefined;
@@ -259,20 +305,10 @@ export async function subscribeMaxWebhook(params: {
 }): Promise<void> {
   const { api, webhookUrl, secret, updateTypes } = params;
 
-  await api.subscribe({
-    url: webhookUrl,
+  const result = await api.subscribe({
+    url: canonicalMaxWebhookUrl(webhookUrl),
     update_types: updateTypes ?? MAX_WEBHOOK_UPDATE_TYPES,
     secret,
   });
-}
-
-/**
- * Unsubscribe from MAX webhook
- */
-export async function unsubscribeMaxWebhook(params: {
-  api: MaxApi;
-  webhookUrl: string;
-}): Promise<void> {
-  const { api, webhookUrl } = params;
-  await api.unsubscribe(webhookUrl);
+  if (result?.success !== true) throw new Error('MAX did not confirm POST /subscriptions');
 }

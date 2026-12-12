@@ -4,6 +4,7 @@ import type { ChannelMessageActionContext } from 'openclaw/plugin-sdk/channel-co
 import type { ResolvedMaxAccount } from './accounts.js';
 import { currentMaxChatForAccount } from './action-scope.js';
 import type { MaxApi } from './api.js';
+import { confirmedMaxMessageId } from './delivery-confirmation.js';
 import { resolveMaxTableMode, toMaxMarkdown } from './format.js';
 
 export function commentMid(value: unknown): string {
@@ -62,7 +63,6 @@ export async function sendTextComment(
   postId: string,
   text: string,
   replyTo?: string | null,
-  beforeSend?: () => void,
 ) {
   const body: Parameters<MaxApi['sendComment']>[1] = commentText(account, text);
   // A reply to the post itself is represented by the comment endpoint. A quoted
@@ -73,10 +73,8 @@ export async function sendTextComment(
     if (comment.body?.mid !== mid) throw new Error('MAX replyTo is not a comment of this post');
     body.link = { type: 'reply', mid };
   }
-  beforeSend?.();
   const result = await api.sendComment(postId, body, account.config.disableLinkPreview);
-  if (!result.message.body?.mid) throw new Error('MAX returned no comment mid');
-  return result.message.body.mid;
+  return confirmedMaxMessageId(result);
 }
 
 /** Reject rather than silently discarding unsupported intent. Core may include

@@ -254,6 +254,84 @@ describe('MAX turn status (progress draft)', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('progress status delete failed'));
   });
 
+  it('awaits the live async visibility getter, even if core registers the legacy getter last', async () => {
+    const progress = createMaxProgressDraft({ account: account(), chatId: '5005' });
+    const { replyOptions } = progress;
+    const visible = vi.fn(async () => true).mockResolvedValueOnce(false);
+    const legacy = vi.fn(() => true);
+    replyOptions.onVerboseProgressVisibilityAsync(visible);
+    replyOptions.onVerboseProgressVisibility(legacy);
+    await replyOptions.onItemEvent(tool('t1', 'read'));
+    await settle(2000);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await replyOptions.onItemEvent(tool('t2', 'write'))).toBe(false);
+    await settle(2000);
+    expect(edit).not.toHaveBeenCalled();
+    expect(visible).toHaveBeenCalledTimes(2);
+    expect(legacy).not.toHaveBeenCalled();
+    await progress.close();
+  });
+
+  it('preserves item order across a slow async-only visibility read', async () => {
+    const progress = createMaxProgressDraft({ account: account(), chatId: '5005' });
+    const { replyOptions } = progress;
+    let release!: (active: boolean) => void;
+    const slow = new Promise<boolean>((resolve) => {
+      release = resolve;
+    });
+    const visible = vi.fn(async () => false).mockReturnValueOnce(slow);
+    replyOptions.onVerboseProgressVisibilityAsync(visible);
+    const first = replyOptions.onItemEvent(tool('t1', 'read'));
+    const second = replyOptions.onItemEvent(tool('t2', 'write'));
+    await settle(2000);
+    expect(send).not.toHaveBeenCalled();
+    expect(visible).toHaveBeenCalledTimes(1);
+    release(false);
+    await Promise.all([first, second]);
+    await settle(2000);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][1]).toMatch(/read[\s\S]*write/i);
+    await progress.close();
+  });
+
+  it.each(['final', 'close'])('ignores a pending visibility result after %s', async (end) => {
+    const progress = createMaxProgressDraft({ account: account(), chatId: '5005' });
+    let release!: (active: boolean) => void;
+    const pending = new Promise<boolean>((resolve) => {
+      release = resolve;
+    });
+    const visible = vi.fn(() => pending);
+    progress.replyOptions.onVerboseProgressVisibilityAsync(visible);
+    const item = progress.replyOptions.onItemEvent(tool('t1', 'read'));
+    await settle(0);
+    expect(visible).toHaveBeenCalledTimes(1);
+    if (end === 'close') await progress.close();
+    else await progress.deliverFinal({ isError: false, send: async () => undefined });
+    // Late callbacks must not wait on an obsolete read either.
+    expect(await progress.replyOptions.onItemEvent(tool('t2', 'write'))).toBe(false);
+    release(false);
+    expect(await item).toBe(false);
+    await settle(2000);
+    expect(send).not.toHaveBeenCalled();
+    if (end === 'final') await progress.close();
+  });
+
+  it('fails only the draft if visibility fails, without a sync retry', async () => {
+    const progress = createMaxProgressDraft({ account: account(), chatId: '5005' });
+    const legacy = vi.fn(() => false);
+    progress.replyOptions.onVerboseProgressVisibility(legacy);
+    progress.replyOptions.onVerboseProgressVisibilityAsync(async () => {
+      throw new Error('visibility unavailable');
+    });
+    expect(await progress.replyOptions.onItemEvent(tool('t1', 'read'))).toBe(false);
+    const answer = vi.fn(async () => undefined);
+    await progress.deliverFinal({ isError: false, send: answer });
+    await progress.close();
+    expect(legacy).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(answer).toHaveBeenCalledTimes(1);
+  });
+
   it('yields to verbose progress and ignores plan events other than updates', async () => {
     const progress = createMaxProgressDraft({ account: account(), chatId: '5005' });
     progress.replyOptions.onVerboseProgressVisibility(() => true);

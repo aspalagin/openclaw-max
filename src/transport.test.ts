@@ -22,7 +22,6 @@ import {
   resolveMaxTransport,
   startMaxPolling,
 } from './monitor.js';
-import { clearMaxSubscriptionsForPolling } from './polling.js';
 import { MaxStateStore } from './state.js';
 import { handleMaxWebhookRequest } from './webhook.js';
 import { resetMaxWebhookHandoversForTest } from './webhook-queue.js';
@@ -43,8 +42,13 @@ function mockLog() {
 
 function mockApi(subscriptions: Array<{ url: string; time: number }>) {
   return {
+    getMe: vi.fn().mockResolvedValue({ user_id: 781235 }),
+    setMyCommands: vi.fn(),
     getSubscriptions: vi.fn().mockResolvedValue({ subscriptions }),
-    subscribe: vi.fn().mockResolvedValue({ success: true }),
+    subscribe: vi.fn().mockImplementation(async ({ url }) => {
+      subscriptions.push({ url, time: 123 });
+      return { success: true };
+    }),
     unsubscribe: vi.fn().mockResolvedValue({ success: true }),
     getUpdates: vi.fn(),
   };
@@ -128,11 +132,8 @@ describe('resolveMaxWebhookSecret', () => {
 });
 
 describe('webhook mode lifecycle', () => {
-  it('registers the route, drops foreign subscriptions and subscribes; keeps it on stop', async () => {
-    const api = mockApi([
-      { url: 'https://old.example/hook', time: 1 },
-      { url: 'https://max.example/max/webhook', time: 2 },
-    ]);
+  it('registers the route, subscribes and keeps it on stop', async () => {
+    const api = mockApi([]);
     const unregisterRoute = vi.fn();
     const registerWebhookRoute = vi.fn(() => unregisterRoute);
     const statuses: MaxStatusPatch[] = [];
@@ -171,8 +172,7 @@ describe('webhook mode lifecycle', () => {
       api.subscribe.mock.invocationCallOrder[0],
     );
 
-    expect(api.unsubscribe).toHaveBeenCalledTimes(1);
-    expect(api.unsubscribe).toHaveBeenCalledWith('https://old.example/hook');
+    expect(api.unsubscribe).not.toHaveBeenCalled();
     expect(api.subscribe).toHaveBeenCalledWith({
       url: 'https://max.example/max/webhook',
       update_types: [...MAX_SUBSCRIBED_UPDATE_TYPES, 'bot_admin_permissions_changed'],
@@ -181,7 +181,7 @@ describe('webhook mode lifecycle', () => {
 
     // Stop: route released, subscription kept.
     expect(unregisterRoute).toHaveBeenCalledTimes(1);
-    expect(api.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(api.unsubscribe).not.toHaveBeenCalled();
 
     // Health: webhook mode never publishes a transport-activity timestamp.
     expect(statuses[0]).toMatchObject({ mode: 'webhook', lastTransportActivityAt: null });
@@ -305,8 +305,8 @@ describe('webhook mode lifecycle', () => {
 });
 
 describe('polling mode', () => {
-  it('removes an active subscription with a warning before polling', async () => {
-    const api = mockApi([{ url: 'https://stale.example/hook', time: 1 }]);
+  it('retains explicit polling with a dormant webhookUrl when there are no subscriptions', async () => {
+    const api = mockApi([]);
     const controller = new AbortController();
     api.getUpdates.mockImplementation(async () => {
       controller.abort();
@@ -327,37 +327,8 @@ describe('polling mode', () => {
         types: expect.not.arrayContaining(['bot_admin_permissions_changed']),
       }),
     );
-    expect(api.unsubscribe).toHaveBeenCalledWith('https://stale.example/hook');
-    expect(api.unsubscribe.mock.invocationCallOrder[0]).toBeLessThan(
-      api.getUpdates.mock.invocationCallOrder[0],
-    );
+    expect(api.unsubscribe).not.toHaveBeenCalled();
     expect(api.subscribe).not.toHaveBeenCalled();
-    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('long polling gets no updates'));
-  });
-
-  it('keeps polling when the subscriptions check fails', async () => {
-    const api = mockApi([]);
-    api.getSubscriptions.mockRejectedValue(new Error('network'));
-    const log = mockLog();
-    await clearMaxSubscriptionsForPolling({
-      api: api as unknown as MaxApi,
-      account: account({}),
-      log,
-    });
-    expect(api.unsubscribe).not.toHaveBeenCalled();
-    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('subscriptions check failed'));
-  });
-
-  it('does nothing when there are no subscriptions', async () => {
-    const api = mockApi([]);
-    const log = mockLog();
-    await clearMaxSubscriptionsForPolling({
-      api: api as unknown as MaxApi,
-      account: account({}),
-      log,
-    });
-    expect(api.unsubscribe).not.toHaveBeenCalled();
-    expect(log.warn).not.toHaveBeenCalled();
   });
 });
 
@@ -416,6 +387,7 @@ describe('webhook subscription watch', () => {
     const stop = startMaxSubscriptionWatch({
       api: api as unknown as MaxApi,
       accountId: 'default',
+      botUserId: 781235,
       webhookUrl: url,
       secret: 'watch-secret',
       abortSignal: controller.signal,
@@ -434,11 +406,20 @@ describe('webhook subscription watch', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(api.getSubscriptions).toHaveBeenCalledTimes(1);
     expect(api.subscribe).not.toHaveBeenCalled();
-    stop();
+    await stop();
+  });
+
+  it('never repairs over a foreign subscription', async () => {
+    const api = mockApi([{ url: 'https://other.example/hook', time: 1 }]);
+    const { stop } = watch(api);
+    await vi.advanceTimersByTimeAsync(MAX_SUBSCRIPTION_CHECK_INTERVAL_MS);
+    expect(api.subscribe).not.toHaveBeenCalled();
+    expect(api.unsubscribe).not.toHaveBeenCalled();
+    await stop();
   });
 
   it('re-subscribes with a warning when MAX dropped our URL', async () => {
-    const api = mockApi([{ url: 'https://other.example/hook', time: 1 }]);
+    const api = mockApi([]);
     const { log, stop } = watch(api);
     await vi.advanceTimersByTimeAsync(MAX_SUBSCRIPTION_CHECK_INTERVAL_MS);
     expect(api.subscribe).toHaveBeenCalledWith({
@@ -448,7 +429,7 @@ describe('webhook subscription watch', () => {
     });
     expect(api.unsubscribe).not.toHaveBeenCalled();
     expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('is gone'));
-    stop();
+    await stop();
   });
 
   it('only logs network errors and retries on the next tick', async () => {
@@ -460,7 +441,7 @@ describe('webhook subscription watch', () => {
     expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('ECONNRESET'));
     await vi.advanceTimersByTimeAsync(MAX_SUBSCRIPTION_CHECK_INTERVAL_MS);
     expect(api.subscribe).toHaveBeenCalledTimes(1);
-    stop();
+    await stop();
   });
 
   it('logs a failed re-subscribe without throwing', async () => {
@@ -469,7 +450,7 @@ describe('webhook subscription watch', () => {
     const { log, stop } = watch(api);
     await vi.advanceTimersByTimeAsync(MAX_SUBSCRIPTION_CHECK_INTERVAL_MS);
     expect(log.error).toHaveBeenCalledWith(expect.stringContaining('re-subscribe failed'));
-    stop();
+    await stop();
   });
 
   it('stops when the account is aborted', async () => {
@@ -480,21 +461,47 @@ describe('webhook subscription watch', () => {
     expect(api.getSubscriptions).not.toHaveBeenCalled();
   });
 
+  it('drains a pending check and does not subscribe after stop', async () => {
+    const api = mockApi([]);
+    let release!: () => void;
+    api.getSubscriptions.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { subscriptions: [] };
+    });
+    const { stop } = watch(api);
+    await vi.advanceTimersByTimeAsync(MAX_SUBSCRIPTION_CHECK_INTERVAL_MS);
+    let stopped = false;
+    const done = stop().then(() => {
+      stopped = true;
+    });
+    await Promise.resolve();
+    expect(stopped).toBe(false);
+    release();
+    await done;
+    expect(api.subscribe).not.toHaveBeenCalled();
+  });
+
   it('runs inside webhook mode and is cleared on stop', async () => {
     const api = mockApi([]);
+    const status = vi.fn();
     const controller = new AbortController();
     const start = startMaxPolling({
       api: api as unknown as MaxApi,
       account: account({ webhookUrl: url, webhookSecret: 'hook-secret-3' }),
+      statusSink: status,
       config: {} as OpenClawConfig,
       abortSignal: controller.signal,
       registerWebhookRoute: (() => () => {}) as never,
     });
-    await vi.waitFor(() => expect(api.subscribe).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() =>
+      expect(status).toHaveBeenCalledWith(expect.objectContaining({ connected: true })),
+    );
     api.getSubscriptions.mockClear();
     await vi.advanceTimersByTimeAsync(MAX_SUBSCRIPTION_CHECK_INTERVAL_MS);
     expect(api.getSubscriptions).toHaveBeenCalledTimes(1);
-    expect(api.subscribe).toHaveBeenCalledTimes(2);
+    expect(api.subscribe).toHaveBeenCalledTimes(1);
     controller.abort();
     await start;
     await vi.advanceTimersByTimeAsync(MAX_SUBSCRIPTION_CHECK_INTERVAL_MS * 2);

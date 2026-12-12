@@ -19,13 +19,19 @@ import {
   MaxApi,
   MaxApiError,
   type MaxAttachment,
+  type MaxDispatch,
   type MaxInlineKeyboardAttachment,
   type MaxInlineKeyboardButton,
   type MaxNewMessageBody,
-  MaxRequestTimeoutError,
   type MaxSendResult,
   type MaxStickerAttachment,
 } from './api.js';
+import {
+  assertMaxCallbackConfirmed,
+  confirmedMaxMessageId,
+  MaxUnconfirmedDeliveryError,
+} from './delivery-confirmation.js';
+import { isMaxDeliveryRefusal, toMaxDeliveryError } from './delivery-outcome.js';
 import { toMaxMarkdown } from './format.js';
 import { downloadMaxRemoteMedia, type MaxLoadedMedia, sanitizeMaxFileName } from './media-temp.js';
 import { getMaxLogger } from './runtime.js';
@@ -49,6 +55,7 @@ export type MaxSendButton = {
 };
 
 export interface MaxSendOptions {
+  dispatch?: MaxDispatch;
   token?: string;
   accountId?: string;
   cfg?: OpenClawConfig;
@@ -326,6 +333,7 @@ async function sendWithBody(params: {
   retry?: (send: () => Promise<MaxSendResult>) => Promise<MaxSendResult>;
 }): Promise<MaxSendOutcome> {
   const { api, to, opts, retry } = params;
+  opts.dispatch?.signal?.throwIfAborted();
   const target = await resolveMaxTarget(api, to);
   let body = typeof params.body === 'function' ? await params.body() : params.body;
   // MAX channels publish only with notifications (POST /messages: notify must
@@ -350,7 +358,7 @@ async function sendWithBody(params: {
     result = await sendTo({ user_id: target.chat_id });
   }
   return {
-    messageId: result.message?.body?.mid ?? '',
+    messageId: confirmedMaxMessageId(result),
     raw: result,
   };
 }
@@ -381,28 +389,9 @@ async function isMaxChannel(api: MaxApi, chatId: number): Promise<boolean> {
 
 /** MAX answer for a chat_id that names no chat of the bot (e.g. a user id). */
 export function isChatNotFound(err: unknown): boolean {
-  if (!(err instanceof MaxApiError)) return false;
+  if (!(err instanceof MaxApiError) || (err.status !== 400 && err.status !== 404)) return false;
   if (err.code === 'dialog.not.found' || err.code === 'chat.not.found') return true;
   return /\b(dialog|chat)\.not\.found\b/.test(err.message);
-}
-
-/**
- * A client-side timeout aborts before the request reaches MAX: aborted sends
- * never appear in the chat and never duplicate (verified against the live chat
- * history). So one retry on a fresh connection is duplicate-safe and recovers
- * the intermittent in-process send stall. Scoped to text sends on purpose —
- * media is not retried here to avoid re-uploading the file.
- */
-async function retryOnceOnTimeout(send: () => Promise<MaxSendResult>): Promise<MaxSendResult> {
-  try {
-    return await send();
-  } catch (err) {
-    if (!(err instanceof MaxRequestTimeoutError)) throw err;
-    getMaxLogger().error(
-      `[MAX] send timed out after ${err.elapsedMs}ms (phase=${err.phase}); retrying once`,
-    );
-    return send();
-  }
 }
 
 /** MAX processes video/file uploads asynchronously: retry the send (not the upload) while attachment.not.ready. */
@@ -425,7 +414,12 @@ function retryWhileAttachmentNotReady(send: () => Promise<MaxSendResult>): Promi
  */
 export function isMaxFormatRejection(err: unknown): boolean {
   if (!(err instanceof MaxApiError) || err.status !== 400) return false;
-  return !isChatNotFound(err) && !isAttachmentNotReady(err) && !isPinUnavailableForDialog(err);
+  return (
+    !err.code?.startsWith('callback.') &&
+    !isChatNotFound(err) &&
+    !isAttachmentNotReady(err) &&
+    !isPinUnavailableForDialog(err)
+  );
 }
 
 /**
@@ -456,14 +450,13 @@ export async function sendMaxMessage(
   text: string,
   opts: MaxSendOptions = {},
 ): Promise<MaxSendOutcome> {
-  const api = new MaxApi({ token: resolveToken(opts) });
+  const api = new MaxApi({ token: resolveToken(opts), dispatch: opts.dispatch });
   return withPlainTextFallback(text, opts, (sendOpts) =>
     sendWithBody({
       api,
       to,
       opts: sendOpts,
       body: buildMaxTextBody(text, sendOpts),
-      retry: retryOnceOnTimeout,
     }),
   );
 }
@@ -478,12 +471,13 @@ export async function answerMaxCallback(
   opts: MaxSendOptions & { notification?: string } = {},
 ): Promise<void> {
   const token = resolveToken(opts);
-  const api = new MaxApi({ token });
+  const api = new MaxApi({ token, dispatch: opts.dispatch });
   await withPlainTextFallback(text, opts, async (answerOpts) => {
-    await api.answerCallback(callbackId, {
+    const result = await api.answerCallback(callbackId, {
       ...(text || opts.buttons?.length ? { message: buildMaxTextBody(text, answerOpts) } : {}),
       ...(opts.notification ? { notification: opts.notification } : {}),
     });
+    assertMaxCallbackConfirmed(result);
   });
 }
 
@@ -500,14 +494,16 @@ export async function editMaxMessage(
   opts: MaxSendOptions = {},
 ): Promise<void> {
   const token = resolveToken(opts);
-  const api = new MaxApi({ token });
+  const api = new MaxApi({ token, dispatch: opts.dispatch });
 
   await withPlainTextFallback(text, opts, async (editOpts) => {
-    await api.editMessage(messageId, {
+    const result = await api.editMessage(messageId, {
       text: formatOutboundText(text, editOpts.format),
       format: editOpts.format ?? undefined,
       ...(opts.buttons?.length ? { attachments: [buildInlineKeyboard(opts.buttons)] } : {}),
     });
+    if (result?.success !== true)
+      throw new MaxUnconfirmedDeliveryError('edit missing success=true');
   });
 }
 
@@ -519,7 +515,7 @@ export async function deleteMaxMessage(
   opts: MaxSendOptions = {},
 ): Promise<void> {
   const token = resolveToken(opts);
-  const api = new MaxApi({ token });
+  const api = new MaxApi({ token, dispatch: opts.dispatch });
 
   await api.deleteMessage(messageId);
 }
@@ -559,7 +555,7 @@ export async function pinMaxMessage(
   } = {},
 ): Promise<MaxPinOutcome> {
   const token = resolveToken(opts);
-  const api = new MaxApi({ token });
+  const api = new MaxApi({ token, dispatch: opts.dispatch });
   const target = await resolveMaxTarget(api, to);
   if (!('chat_id' in target) || opts.chatType === 'dialog') {
     return { pinned: false, reason: MAX_PIN_DIALOG_REASON };
@@ -585,7 +581,7 @@ export async function pinMaxMessage(
 
 export async function unpinMaxMessage(to: string, opts: MaxSendOptions = {}): Promise<void> {
   const token = resolveToken(opts);
-  const api = new MaxApi({ token });
+  const api = new MaxApi({ token, dispatch: opts.dispatch });
   const target = await resolveMaxTarget(api, to);
   if (!('chat_id' in target)) throw new Error('MAX unpin requires a chat id target');
   await api.unpinMessage(target.chat_id);
@@ -605,7 +601,7 @@ export function detectMaxMediaType(mediaPath: string): 'image' | 'video' | 'audi
 }
 
 function isAttachmentNotReady(err: unknown): boolean {
-  if (!(err instanceof MaxApiError)) return false;
+  if (!(err instanceof MaxApiError) || err.status !== 400) return false;
   if (err.code === 'attachment.not.ready') return true;
   const message =
     typeof (err.body as { message?: unknown })?.message === 'string'
@@ -801,7 +797,7 @@ async function uploadMaxAttachment(
     const uploaded = await api.uploadMedia(type, media.buffer, media.contentType, media.fileName);
     return { type, payload: { token: uploaded.token } };
   } catch (err) {
-    if (type !== 'audio' || !(err instanceof MaxApiError)) throw err;
+    if (type !== 'audio' || !(err instanceof MaxApiError) || err.status !== 400) throw err;
     getMaxLogger().warn(
       `[MAX] audio upload of ${media.fileName} refused (${err.code ?? err.status}); sending as a file`,
     );
@@ -810,12 +806,16 @@ async function uploadMaxAttachment(
 }
 
 /**
- * MAX refused a message with an audio attachment (400, also an audio still
- * not processed after the attachment.not.ready retries): nothing was created,
- * so one resend with the audio as a file cannot duplicate.
+ * An explicit attachment rejection can fall back to another representation.
+ * Do not turn an exhausted attachment.not.ready into a second upload.
  */
-function isMaxAudioRefusal(err: unknown): boolean {
-  return err instanceof MaxApiError && err.status === 400 && !isChatNotFound(err);
+function isMaxAttachmentRefusal(err: unknown): err is MaxApiError {
+  return (
+    err instanceof MaxApiError &&
+    err.status === 400 &&
+    !isChatNotFound(err) &&
+    !isAttachmentNotReady(err)
+  );
 }
 
 /**
@@ -834,6 +834,7 @@ async function sendMaxAttachmentsMessage(
   sources: MaxMediaSource[],
   opts: MaxMediaSendOptions,
 ): Promise<MaxSendOutcome> {
+  opts.dispatch?.signal?.throwIfAborted();
   const links = await Promise.all(sources.map(isPublicImageLink));
   // Loaded once per message: a resend reuses the bytes instead of a new read.
   const loaded = new Map<number, Promise<MaxLoadedMedia>>();
@@ -844,6 +845,7 @@ async function sendMaxAttachmentsMessage(
     const attachments: MaxAttachment[] = [];
     hasAudio = false;
     for (const [index, source] of sources.entries()) {
+      opts.dispatch?.signal?.throwIfAborted();
       if (allowLinks && links[index]) {
         attachments.push({ type: 'image', payload: { url: source as string } });
         continue;
@@ -881,9 +883,9 @@ async function sendMaxAttachmentsMessage(
     try {
       return await send(false);
     } catch (err) {
-      if (!hasAudio || !isMaxAudioRefusal(err)) throw err;
+      if (!hasAudio || !isMaxAttachmentRefusal(err)) throw err;
       getMaxLogger().warn(
-        `[MAX] message with audio refused (${(err as MaxApiError).code ?? 400}); sending the audio as a file`,
+        `[MAX] message with audio refused (${err.code ?? 400}); sending the audio as a file`,
       );
       audioAsFile = true;
       return send(false);
@@ -892,7 +894,7 @@ async function sendMaxAttachmentsMessage(
   try {
     return await send(true);
   } catch (err) {
-    if (!(err instanceof MaxApiError)) throw err;
+    if (!isMaxAttachmentRefusal(err)) throw err;
     getMaxLogger().warn(
       `[MAX] image by URL refused (${err.code ?? err.status}); uploading instead`,
     );
@@ -914,7 +916,7 @@ export async function sendMaxMediaMessage(
   opts: MaxMediaSendOptions = {},
 ): Promise<MaxSendOutcome> {
   const token = resolveToken(opts);
-  const api = new MaxApi({ token });
+  const api = new MaxApi({ token, dispatch: opts.dispatch });
   return sendMaxAttachmentsMessage(api, to, caption, [mediaPath], opts);
 }
 
@@ -948,33 +950,47 @@ export function groupMaxMedia<T extends MaxMediaSource>(sources: T[]): T[][] {
  * Send several media as few messages as MAX allows (albums of up to 12
  * images/videos). Caption and reply link go on the first message, buttons on
  * the last. Without `onError` the first failure throws; with it, a failed
- * message is reported and the rest are still sent.
+ * message is reported and independent groups may follow an explicit refusal.
+ * Never carry on after a cancellation or an ambiguous write.
  */
 export async function sendMaxMediaGroup(
   to: string,
   caption: string,
   sources: MaxMediaSource[],
-  opts: MaxMediaSendOptions & { onError?: (err: unknown, sources: MaxMediaSource[]) => void } = {},
+  opts: MaxMediaSendOptions & {
+    onError?: (err: unknown, sources: MaxMediaSource[]) => void;
+    onConfirmed?: (messageId: string) => Promise<void>;
+  } = {},
 ): Promise<{ messageIds: string[] }> {
   const token = resolveToken(opts);
-  const api = new MaxApi({ token });
-  const { onError, ...sendOpts } = opts;
+  const api = new MaxApi({ token, dispatch: opts.dispatch });
+  const { onError, onConfirmed, ...sendOpts } = opts;
   const groups = groupMaxMedia(sources);
   const messageIds: string[] = [];
   for (let index = 0; index < groups.length; index += 1) {
     const first = index === 0;
     const last = index === groups.length - 1;
     try {
+      opts.dispatch?.signal?.throwIfAborted();
       const sent = await sendMaxAttachmentsMessage(api, to, first ? caption : '', groups[index], {
         ...sendOpts,
         replyToMessageId: first ? sendOpts.replyToMessageId : undefined,
         buttons: last ? sendOpts.buttons : undefined,
       });
-      if (sent.messageId) messageIds.push(sent.messageId);
+      messageIds.push(sent.messageId);
     } catch (err) {
-      if (!onError) throw err;
+      if (!onError) {
+        // A receipt observer owns the outer SDK envelope, including any
+        // previous text or callback. Standalone callers still get the IDs.
+        if (!onConfirmed && messageIds.length)
+          throw toMaxDeliveryError(err, { messageIds, texts: [] });
+        throw err;
+      }
       onError(err, groups[index]);
+      if (!isMaxDeliveryRefusal(err)) break;
+      continue;
     }
+    await onConfirmed?.(messageIds[messageIds.length - 1]);
   }
   return { messageIds };
 }
@@ -987,7 +1003,7 @@ export async function sendMaxContact(
   contact: { name: string; contactId?: number; vcfPhone?: string; vcfInfo?: string },
   opts: MaxSendOptions = {},
 ): Promise<MaxSendOutcome> {
-  const api = new MaxApi({ token: resolveToken(opts) });
+  const api = new MaxApi({ token: resolveToken(opts), dispatch: opts.dispatch });
 
   // MAX API requires either contact_id (MAX user_id) or vcf_info (VCard string)
   // Without either, returns 400 "Missing info for contact attachment".
@@ -1024,7 +1040,7 @@ export async function sendMaxLocation(
   text?: string,
   opts: MaxSendOptions = {},
 ): Promise<MaxSendOutcome> {
-  const api = new MaxApi({ token: resolveToken(opts) });
+  const api = new MaxApi({ token: resolveToken(opts), dispatch: opts.dispatch });
   const attachment: MaxAttachment = {
     type: 'location',
     latitude: location.latitude,
@@ -1047,7 +1063,7 @@ export async function sendMaxSticker(
   stickerCode: string,
   opts: MaxSendOptions = {},
 ): Promise<MaxSendOutcome> {
-  const api = new MaxApi({ token: resolveToken(opts) });
+  const api = new MaxApi({ token: resolveToken(opts), dispatch: opts.dispatch });
   const stickerAttachment: MaxStickerAttachment = {
     type: 'sticker',
     payload: { code: stickerCode },

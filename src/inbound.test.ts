@@ -426,7 +426,12 @@ describe('forwarded messages', () => {
         const { dispatcherOptions } = params as {
           dispatcherOptions: { deliver: (payload: unknown, info: unknown) => Promise<void> };
         };
-        await dispatcherOptions.deliver({ text: 'Noted' }, { kind: 'final' });
+        await expect(
+          dispatcherOptions.deliver({ text: 'Noted' }, { kind: 'final' }),
+        ).resolves.toMatchObject({
+          visibleReplySent: true,
+          messageIds: ['mid.reply'],
+        });
       },
     ) as never;
     global.fetch = vi.fn().mockResolvedValue({
@@ -858,10 +863,13 @@ describe('edit streaming draft (streamMode "partial")', () => {
       },
     ) as never;
     setMaxRuntime(runtime.core as never);
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ message: { body: { mid: 'mid.draft' }, recipient: DIALOG } }),
-    });
+    global.fetch = vi.fn(async (_url: unknown, init?: RequestInit) =>
+      Response.json(
+        init?.method === 'POST'
+          ? { message: { body: { mid: 'mid.draft' }, recipient: DIALOG } }
+          : { success: true },
+      ),
+    );
   }
 
   const hello = () => created({ body: { mid: 'mid.q', seq: 1, text: 'hello' } });

@@ -1,6 +1,6 @@
 /**
- * Long-polling transport: GET /updates loop with a persisted marker, and the
- * start-up cleanup of webhook subscriptions that would silence polling.
+ * Long-polling transport: GET /updates loop with a persisted marker, and a
+ * fail-closed check for subscriptions that would silence polling.
  */
 
 import {
@@ -13,7 +13,7 @@ import {
   sleepWithAbort,
 } from 'openclaw/plugin-sdk/runtime-env';
 
-import { MaxApiError, type MaxSubscription, type MaxUpdate } from './api.js';
+import { MaxApiError, type MaxUpdate } from './api.js';
 import { dispatchUpdate } from './dispatch.js';
 import { isMaxGatewayDrainingError, waitForMaxDrainRetry } from './gateway-drain.js';
 import {
@@ -21,39 +21,18 @@ import {
   type MaxMonitorOptions,
   type MaxStatusPatch,
 } from './monitor-types.js';
+import { readMaxSubscriptions } from './subscription-guard.js';
 import { runWithMaxTurnAdoption } from './turn-adoption.js';
 import { type MaxUpdateJournal, openMaxUpdateJournal } from './update-journal.js';
 import { maxUpdateDedupeKey } from './webhook.js';
 import { resolveMaxEventMaxAgeMs, staleMaxUpdateAgeMs } from './webhook-queue.js';
 
-/**
- * Polling mode: MAX stops serving GET /updates while any webhook subscription
- * exists, so a leftover subscription (another deploy, a manual test) would
- * leave the bot deaf without a single error. Remove it and say so.
- * @internal exported for testing.
- */
-export async function clearMaxSubscriptionsForPolling(
-  opts: Pick<MaxMonitorOptions, 'api' | 'account' | 'log'>,
-): Promise<void> {
-  const { api, account, log } = opts;
-  let subscriptions: MaxSubscription[];
-  try {
-    subscriptions = (await api.getSubscriptions()).subscriptions ?? [];
-  } catch (err) {
-    log?.warn(`[${account.accountId}] MAX subscriptions check failed: ${String(err)}`);
-    return;
-  }
-  for (const subscription of subscriptions) {
-    log?.warn(
-      `[${account.accountId}] MAX webhook subscription ${subscription.url} is active — long polling gets no updates while it exists; removing it`,
+/** An active subscription blocks polling; absence of evidence is not permission to delete. */
+export async function assertMaxPollingAvailable(opts: MaxMonitorOptions): Promise<void> {
+  if ((await readMaxSubscriptions(opts.api)).length > 0) {
+    throw new Error(
+      'MAX active webhook blocks polling; verify subscription ownership before switching transport',
     );
-    try {
-      await api.unsubscribe(subscription.url);
-    } catch (err) {
-      log?.error(
-        `[${account.accountId}] MAX unsubscribe ${subscription.url} failed: ${String(err)}`,
-      );
-    }
   }
 }
 

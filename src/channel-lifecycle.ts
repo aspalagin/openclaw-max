@@ -206,44 +206,12 @@ export const maxGatewayAdapter: NonNullable<MaxChannelPlugin['gateway']> = {
       (network.apiBaseUrl !== DEFAULT_MAX_API_BASE_URL ? ` api=${network.apiBaseUrl}` : '') +
       (network.proxyUrl ? ` proxy=${redactProxyUrl(network.proxyUrl)}` : '');
 
-    let botLabel = '';
-    let botUserId: number | undefined;
-    let botUsername: string | undefined;
-    try {
-      const probeApi = new MaxApi({ token, timeoutMs: 3000, network });
-      const me = await probeApi.getMe();
-      if (me.username) {
-        botLabel = ` (@${me.username})`;
-        botUsername = me.username;
-      }
-      botUserId = me.user_id;
-    } catch {
-      // probe failed, continue anyway
-    }
-
-    ctx.log?.info(`[${account.accountId}] Starting MAX provider${botLabel}${route}`);
-
-    const api = new MaxApi({ token, network });
-
-    // Register bot commands if configured
-    const commands = ctx.cfg.channels?.max?.commands as
-      Array<{ name: string; description?: string }> | undefined;
-    if (commands?.length) {
-      try {
-        await api.setMyCommands(commands);
-        ctx.log?.info(`[${account.accountId}] Registered ${commands.length} bot commands`);
-      } catch (err) {
-        ctx.log?.error(`[${account.accountId}] Failed to register commands: ${String(err)}`);
-      }
-    }
-
+    ctx.log?.info(`[${account.accountId}] Starting MAX provider${route}`);
     return startMaxPolling({
-      api,
+      api: new MaxApi({ token, network }),
       account,
       config: ctx.cfg,
       abortSignal: ctx.abortSignal,
-      botUserId,
-      botUsername,
       log: ctx.log,
       statusSink: (patch) => {
         const current = ctx.getStatus();

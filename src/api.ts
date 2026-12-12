@@ -19,6 +19,7 @@ import * as tls from 'node:tls';
 import { retryAsync } from 'openclaw/plugin-sdk/runtime-env';
 import { Agent, buildConnector, fetch as undiciFetch, ProxyAgent } from 'undici';
 
+import { assertMaxCallbackConfirmed, confirmedMaxMessageId } from './delivery-confirmation.js';
 import {
   bypassesProxy,
   lookupMaxNetwork,
@@ -219,7 +220,15 @@ function buildMultipartFileBody(
 
 // ────────────────────── API Client ──────────────────────
 
+/** Host-owned fences only. Never accept these from the outgoing payload. */
+export interface MaxDispatch {
+  signal?: AbortSignal;
+  onPlatformSendDispatch?: () => Promise<void>;
+  assertDirectAdapterHandoff?: () => void;
+}
+
 export interface MaxApiOptions {
+  dispatch?: MaxDispatch;
   token: string;
   /** Overrides the API base URL of the network settings (tests). */
   baseUrl?: string;
@@ -367,8 +376,7 @@ export function describeMaxErrorBody(body: unknown): string {
 
 /**
  * A request that hit the client-side deadline (our AbortController), as opposed
- * to a caller-supplied stop signal. Carries the stalled phase so the send path
- * can decide whether one retry on a fresh connection is safe.
+ * to a caller-supplied stop signal. Neither phase proves a POST was rejected.
  */
 export class MaxRequestTimeoutError extends Error {
   constructor(
@@ -390,8 +398,7 @@ export class MaxRequestTimeoutError extends Error {
  */
 function isRetryableError(err: unknown, idempotent: boolean): boolean {
   if (err instanceof MaxNetworkConfigError || err instanceof MaxApiResultError) return false;
-  // A client-side timeout is safe to retry only for idempotent methods here; the
-  // send path handles its own single, duplicate-safe retry for POST /messages.
+  // A timeout may happen after a successful write, even before response headers.
   if (err instanceof MaxRequestTimeoutError) return idempotent;
   if (err instanceof MaxApiError) {
     if (err.status === 429) return true; // rate-limited: request was rejected, safe to retry
@@ -408,6 +415,7 @@ function isRetryableError(err: unknown, idempotent: boolean): boolean {
 const IDEMPOTENT_METHODS = new Set(['GET', 'PUT', 'DELETE']);
 
 export class MaxApi {
+  private readonly dispatch?: MaxDispatch;
   private token: string;
   private baseUrl: string | undefined;
   private explicitNetwork: MaxNetwork | undefined;
@@ -419,6 +427,7 @@ export class MaxApi {
 
   constructor(opts: MaxApiOptions) {
     this.token = opts.token;
+    this.dispatch = opts.dispatch;
     this.sendLimiter = opts.sendLimiter === undefined ? sharedSendLimiter : opts.sendLimiter;
     this.tokenKey = createHash('sha256').update(opts.token).digest('hex').slice(0, 12);
     this.baseUrl = opts.baseUrl?.replace(/\/+$/, '');
@@ -462,6 +471,18 @@ export class MaxApi {
       }
     }
 
+    // After the chat limiter, preparation and every retry delay. Do not mark
+    // a media upload or a lookup as the recipient-visible dispatch.
+    const delivery =
+      method === 'POST' &&
+      (path === '/messages' || path === '/answers' || path.endsWith('/comments'));
+    const callerSignal = externalSignal ?? this.dispatch?.signal;
+    callerSignal?.throwIfAborted();
+    if (delivery && this.dispatch?.onPlatformSendDispatch)
+      await this.dispatch.onPlatformSendDispatch();
+    callerSignal?.throwIfAborted();
+    this.dispatch?.assertDirectAdapterHandoff?.();
+
     const controller = new AbortController();
     let timedOutByUs = false;
     let gotResponse = false;
@@ -473,8 +494,8 @@ export class MaxApi {
     // A caller-supplied signal (the channel stop) must cancel the in-flight
     // request, not just be polled between requests: a 35s long poll otherwise
     // keeps running long after the gateway asked the channel to stop.
-    const signal = externalSignal
-      ? AbortSignal.any([controller.signal, externalSignal])
+    const signal = callerSignal
+      ? AbortSignal.any([controller.signal, callerSignal])
       : controller.signal;
 
     try {
@@ -482,6 +503,10 @@ export class MaxApi {
         url.toString(),
         {
           method,
+          // A 307/308 must not implicitly replay a delivery or change a subscription.
+          ...(delivery || (path === '/subscriptions' && method !== 'GET')
+            ? { redirect: 'error' }
+            : {}),
           headers: {
             Authorization: this.token,
             ...(body ? { 'Content-Type': 'application/json' } : {}),
@@ -493,7 +518,10 @@ export class MaxApi {
       );
       gotResponse = true;
 
-      const json = (await res.json().catch(() => null)) as T;
+      const json = (await res.json().catch((err: unknown) => {
+        if (res.ok && signal.aborted) throw err;
+        return null;
+      })) as T;
 
       const elapsedMs = Date.now() - startedAt;
       // The long poll blocks server-side for its `timeout` seconds by design, so
@@ -524,12 +552,18 @@ export class MaxApi {
         const error = new MaxApiError(`MAX API ${summary}`, res.status, json);
         const retryAfter = res.headers?.get?.('retry-after');
         if (retryAfter) {
-          const seconds = Number(retryAfter);
-          if (Number.isFinite(seconds) && seconds > 0) error.retryAfterMs = seconds * 1000;
+          const delay = Number.isFinite(Number(retryAfter))
+            ? Number(retryAfter) * 1000
+            : Date.parse(retryAfter) - Date.now();
+          if (Number.isFinite(delay) && delay > 0) error.retryAfterMs = delay;
         }
         throw error;
       }
 
+      if (delivery) {
+        if (path === '/answers') assertMaxCallbackConfirmed(json as MaxSimpleResult);
+        else confirmedMaxMessageId(json as MaxSendResult);
+      }
       return json;
     } catch (err) {
       const elapsedMs = Date.now() - startedAt;
@@ -578,7 +612,11 @@ export class MaxApi {
         minDelayMs: 500,
         maxDelayMs: 5_000,
         label: `MAX ${method} ${path}`,
-        shouldRetry: (err) => isRetryableError(err, idempotent),
+        // retryAsync clamps delays to maxDelayMs. Never shorten a longer
+        // Retry-After: return the explicit refusal to the caller instead.
+        shouldRetry: (err) =>
+          !(err instanceof MaxApiError && (err.retryAfterMs ?? 0) > 5_000) &&
+          isRetryableError(err, idempotent),
         retryAfterMs: (err) => (err instanceof MaxApiError ? err.retryAfterMs : undefined),
       },
     );
@@ -859,6 +897,8 @@ export class MaxApi {
     // multipart with a known Content-Length is accepted.
     const multipart = buildMultipartFileBody('data', fileName, mimeType, fileBuffer);
 
+    this.dispatch?.signal?.throwIfAborted();
+    this.dispatch?.assertDirectAdapterHandoff?.();
     const uploadRes = await maxFetch(
       uploadUrl,
       {
@@ -868,6 +908,7 @@ export class MaxApi {
           'Content-Length': String(multipart.body.byteLength),
         },
         body: multipart.body,
+        signal: this.dispatch?.signal,
       },
       this.network().proxyUrl,
     );

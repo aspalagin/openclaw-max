@@ -6,13 +6,16 @@
  */
 
 import type { ChannelLogSink } from 'openclaw/plugin-sdk/channel-contract';
-import { createChannelPartialDeliveryError } from 'openclaw/plugin-sdk/channel-inbound';
 import type { OpenClawConfig, ReplyPayload } from 'openclaw/plugin-sdk/core';
-import { PlatformMessageNotDispatchedError } from 'openclaw/plugin-sdk/error-runtime';
-import { LocalMediaAccessError } from 'openclaw/plugin-sdk/web-media';
 
 import type { ResolvedMaxAccount } from './accounts.js';
-import { type MaxApi, MaxApiError, MaxApiResultError } from './api.js';
+import type { MaxApi } from './api.js';
+import { confirmedMaxMessageId } from './delivery-confirmation.js';
+import {
+  isMaxDeliveryRefusal,
+  type MaxVisibleDelivery,
+  toMaxDeliveryError,
+} from './delivery-outcome.js';
 import { resolveMaxTableMode, toMaxMarkdown } from './format.js';
 import {
   isMaxPinEnabled,
@@ -32,45 +35,7 @@ import {
 } from './send.js';
 import type { MaxDraftStream } from './stream-draft.js';
 
-/** What already reached the chat when a later send failed. */
-interface MaxVisibleDelivery {
-  messageIds: string[];
-  /** Text chunks the recipient can see, in order. */
-  texts: string[];
-  /** A button press was answered (POST /answers: visible, but no message id). */
-  callbackAnswered?: boolean;
-}
-
-/**
- * Delivery failure per the SDK contract: once anything became visible (a
- * chunk, an album, the stream draft) the error keeps that subset
- * (createChannelPartialDeliveryError); a send MAX refused outright (4xx)
- * proves nothing was dispatched (PlatformMessageNotDispatchedError, retryable
- * only for 429), as does a local file refused by the media access policy;
- * anything else (5xx, timeout, network) may have been applied and is
- * rethrown as is.
- * @internal exported for testing.
- */
-export function toMaxDeliveryError(err: unknown, visible: MaxVisibleDelivery): unknown {
-  if (visible.messageIds.length > 0 || visible.callbackAnswered) {
-    const content = visible.texts.join('\n\n');
-    return createChannelPartialDeliveryError(err, {
-      visibleReplySent: true,
-      messageIds: [...visible.messageIds],
-      ...(content ? { content } : {}),
-    });
-  }
-  if (err instanceof MaxApiError && err.status >= 400 && err.status < 500) {
-    return new PlatformMessageNotDispatchedError(err.message, {
-      cause: err,
-      retryable: err.status === 429,
-    });
-  }
-  if (err instanceof MaxApiResultError || err instanceof LocalMediaAccessError) {
-    return new PlatformMessageNotDispatchedError(err.message, { cause: err, retryable: false });
-  }
-  return err;
-}
+export { toMaxDeliveryError } from './delivery-outcome.js';
 
 function logSendFailure(
   account: ResolvedMaxAccount,
@@ -129,7 +94,7 @@ export async function deliverMaxCommentReply(params: {
   });
   try {
     for (const chunk of chunks) {
-      const { message } = await api.sendComment(
+      const result = await api.sendComment(
         postId,
         {
           text: chunk,
@@ -137,8 +102,7 @@ export async function deliverMaxCommentReply(params: {
         },
         disableLinkPreview,
       );
-      if (!message.body?.mid) throw new Error('MAX comment response has no message id');
-      visible.messageIds.push(message.body.mid);
+      visible.messageIds.push(confirmedMaxMessageId(result));
       visible.texts.push(chunk);
       params.statusSink?.({ lastOutboundAt: Date.now() });
     }
@@ -177,7 +141,7 @@ export async function deliverMaxReply(params: {
   localMedia?: MaxLocalMediaAccess;
   /** Reply dispatcher kind of the payload: tool summaries go without link previews by default. */
   kind?: 'tool' | 'block' | 'final';
-}): Promise<void> {
+}) {
   const { payload, account, chatId, config, log, statusSink } = params;
   const core = getMaxRuntime();
   // MAX dialect and tables (markdown.tables) before chunking: a table becomes
@@ -310,7 +274,9 @@ export async function deliverMaxReply(params: {
   // audio follows without a caption; the text is never taken from the
   // spoken text, so it reaches the chat once.
   const asVoice = payload.audioAsVoice === true;
-  if (mediaList.length) {
+  // Do not continue a batch after cancellation or an ambiguous write. An
+  // explicit refusal may still allow the independent media to go through.
+  if (mediaList.length && (!failure || isMaxDeliveryRefusal(failure.err))) {
     const sent = await sendMaxMediaGroup(chatId, '', mediaList, {
       token: account.token,
       replyToMessageId: params.replyToId,
@@ -322,7 +288,7 @@ export async function deliverMaxReply(params: {
         log?.error(
           `[${account.accountId}] MAX media send failed (${failed.length} item(s)): ${String(err)}`,
         );
-        failure ??= { err };
+        if (!failure || !isMaxDeliveryRefusal(err)) failure = { err };
       },
     });
     for (const id of sent.messageIds) noteDelivered(id);
@@ -364,4 +330,8 @@ export async function deliverMaxReply(params: {
   }
 
   if (failure) throw toMaxDeliveryError(failure.err, visible);
+  return {
+    visibleReplySent: visible.messageIds.length > 0 || visible.callbackAnswered === true,
+    messageIds: visible.messageIds,
+  };
 }

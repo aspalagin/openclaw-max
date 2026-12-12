@@ -9,6 +9,7 @@
 import type { ChannelLogSink } from 'openclaw/plugin-sdk/channel-contract';
 
 import type { ResolvedMaxAccount } from './accounts.js';
+import { isMaxDeliveryRefusal, toMaxDeliveryError } from './delivery-outcome.js';
 import { resolveMaxTableMode, toMaxMarkdown } from './format.js';
 import {
   deleteMaxMessage,
@@ -64,6 +65,7 @@ export function createMaxDraftStream(params: {
   let draftTimer: ReturnType<typeof setTimeout> | null = null;
   let draftStopped = false;
   let draftFinalized = false;
+  let uncertainWrite: { error: unknown } | undefined;
   // Sends and edits run one at a time: a deferred update or the final never
   // races the first send (which would leave a second, orphaned draft).
   let inflight: Promise<void> = Promise.resolve();
@@ -107,7 +109,6 @@ export function createMaxDraftStream(params: {
       return;
     }
 
-    draftLastText = trimmed;
     draftLastEditAt = now;
 
     const run = inflight.then(async () => {
@@ -123,7 +124,7 @@ export function createMaxDraftStream(params: {
             format: 'markdown',
             ...resolveMaxSendFlags(account.config),
           });
-          draftMid = res.messageId || null;
+          draftMid = res.messageId;
           statusSink?.({ lastOutboundAt: Date.now() });
         } else {
           // Edit existing message
@@ -132,7 +133,11 @@ export function createMaxDraftStream(params: {
             format: 'markdown',
           });
         }
+        draftLastText = trimmed;
       } catch (err) {
+        // A missing receipt is not a reason to create a second message when
+        // the final arrives. A known mid can still be edited in place.
+        if (!draftMid && !isMaxDeliveryRefusal(err)) uncertainWrite = { error: err };
         draftStopped = true;
         log?.debug?.(`[${account.accountId}] MAX draft stream failed: ${String(err)}`);
       }
@@ -170,11 +175,16 @@ export function createMaxDraftStream(params: {
         return true;
       } catch (err) {
         log?.warn(`[${account.accountId}] MAX draft final edit failed: ${String(err)}`);
-        return false;
+        if (isMaxDeliveryRefusal(err)) return false;
+        // The edit may already contain the final. Do not delete it or POST
+        // another copy, even if the SDK subsequently runs draft cleanup.
+        uncertainWrite = { error: toMaxDeliveryError(err, { messageIds: [draftMid], texts: [] }) };
+        throw uncertainWrite.error;
       }
     },
     discard: async () => {
       await stop();
+      if (uncertainWrite) return false;
       if (!draftMid) return true;
       try {
         await deleteMaxMessage(draftMid, { token: account.token });
@@ -186,6 +196,9 @@ export function createMaxDraftStream(params: {
       }
     },
     clear: stop,
-    settle: stop,
+    settle: async () => {
+      await stop();
+      if (uncertainWrite) throw uncertainWrite.error;
+    },
   };
 }

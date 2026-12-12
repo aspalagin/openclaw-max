@@ -11,9 +11,11 @@
  * stream-draft.ts (replies).
  */
 
-import { type MaxMonitorOptions, resolveMaxTransport } from './monitor-types.js';
-import { clearMaxSubscriptionsForPolling, startMaxPollingLoop } from './polling.js';
+import { withMaxConsumerLease } from './consumer-lease.js';
+import type { MaxMonitorOptions } from './monitor-types.js';
+import { assertMaxPollingAvailable, startMaxPollingLoop } from './polling.js';
 import { MaxStateStore } from './state.js';
+import { checkMaxPeers, maxWebhookUrl, requireMaxBotId } from './subscription-guard.js';
 import { startMaxWebhook } from './webhook-runner.js';
 
 export {
@@ -26,25 +28,48 @@ export {
 } from './monitor-types.js';
 
 export async function startMaxPolling(opts: MaxMonitorOptions): Promise<void> {
-  const { account, log } = opts;
-
-  // Persistent state: polling marker + chat registry + webhook secret
-  if (!opts.state) {
-    opts.state = new MaxStateStore(account.accountId, (err) => {
+  const { account, api, abortSignal, log } = opts;
+  if (abortSignal.aborted) return;
+  const url = maxWebhookUrl(opts);
+  if (opts.botUserId == null) {
+    const me = await api.getMe();
+    opts.botUserId = requireMaxBotId(me?.user_id);
+    opts.botUsername = me.username ?? undefined;
+    if (me.username) log?.info(`[${account.accountId}] MAX bot @${me.username}`);
+  }
+  const botId = requireMaxBotId(opts.botUserId);
+  await withMaxConsumerLease(botId, url, async () => {
+    if (abortSignal.aborted) return;
+    await checkMaxPeers(opts, url);
+    opts.state ??= new MaxStateStore(account.accountId, (err) => {
       log?.error(`[${account.accountId}] MAX state persist failed: ${String(err)}`);
     });
-  }
-  try {
-    await opts.state.load();
-  } catch (err) {
-    log?.error(`[${account.accountId}] MAX state load failed: ${String(err)}`);
-  }
+    try {
+      await opts.state.load();
+    } catch (err) {
+      log?.error(`[${account.accountId}] MAX state load failed: ${String(err)}`);
+    }
+    if (abortSignal.aborted) return;
+    if (url) {
+      await startMaxWebhook(opts, botId, url, () => registerCommands(opts));
+    } else {
+      await assertMaxPollingAvailable(opts);
+      await registerCommands(opts);
+      if (!abortSignal.aborted) await startMaxPollingLoop(opts);
+    }
+  });
+}
 
-  if (resolveMaxTransport(account.config) === 'webhook') {
-    await startMaxWebhook(opts);
-  } else {
-    // An active subscription silently disables long polling on the MAX side.
-    await clearMaxSubscriptionsForPolling(opts);
-    await startMaxPollingLoop(opts);
+/** Even PATCH /me must wait until the transport checks have succeeded. */
+async function registerCommands(opts: MaxMonitorOptions): Promise<void> {
+  const { account, api, config, log, abortSignal } = opts;
+  const commands = config.channels?.max?.commands as
+    Array<{ name: string; description?: string }> | undefined;
+  if (!commands?.length || abortSignal.aborted) return;
+  try {
+    await api.setMyCommands(commands);
+    log?.info(`[${account.accountId}] Registered ${commands.length} bot commands`);
+  } catch (err) {
+    log?.error(`[${account.accountId}] Failed to register commands: ${String(err)}`);
   }
 }

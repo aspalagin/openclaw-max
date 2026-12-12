@@ -26,6 +26,7 @@ import type { MaxMonitorOptions } from './monitor-types.js';
 import { materializeMaxPresentation } from './presentation.js';
 import { createMaxProgressDraft } from './progress-draft.js';
 import { getMaxRuntime } from './runtime.js';
+import { readMaxSessionUpdatedAt } from './sdk-compat.js';
 import { sendMaxMessage } from './send.js';
 import type { MaxStateStore } from './state.js';
 import { createMaxDraftStream } from './stream-draft.js';
@@ -334,18 +335,10 @@ export async function processIncomingMessage(
     agentId: route.agentId,
   });
   const envelopeOptions = core.channel.reply.resolveEnvelopeFormatOptions(config);
-  const session = core.channel.session as typeof core.channel.session & {
-    readSessionUpdatedAtAsync?: (
-      params: Parameters<typeof core.channel.session.readSessionUpdatedAt>[0],
-    ) => Promise<ReturnType<typeof core.channel.session.readSessionUpdatedAt>>;
-  };
-  const timestampParams = {
+  const previousTimestamp = await readMaxSessionUpdatedAt(core.channel.session, {
     storePath,
     sessionKey,
-  };
-  const previousTimestamp = session.readSessionUpdatedAtAsync
-    ? await session.readSessionUpdatedAtAsync(timestampParams)
-    : session.readSessionUpdatedAt(timestampParams);
+  });
 
   // Combine text and attachment descriptions for the agent; a forward follows
   // the sender's own text as a marked block.
@@ -585,10 +578,17 @@ export async function processIncomingMessage(
               kind: info.kind,
             });
           if (progress && info.kind === 'final') {
-            await progress.deliverFinal({ isError: payload.isError === true, send });
-          } else {
-            await send();
+            // Progress may consume a final itself. Return only actual send receipts.
+            let receipt: Awaited<ReturnType<typeof send>> | undefined;
+            await progress.deliverFinal({
+              isError: payload.isError === true,
+              send: async () => {
+                receipt = await send();
+              },
+            });
+            return receipt;
           }
+          return send();
         },
         onError: (err, info) => {
           log?.error(`[${account.accountId}] MAX ${info.kind} reply failed: ${String(err)}`);

@@ -12,11 +12,16 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Both pinned release commits are needed for the offline fixtures.
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: "24.16.0"
       - run: npm ci --ignore-scripts
       # Known vulnerabilities in the runtime dependencies shipped with the
       # package (undici, zod); dev tools and the host's own openclaw peer are
@@ -25,18 +30,68 @@ jobs:
       - run: npm run format:check
       - run: npm run lint
       - run: npm run check:cycles
+      - run: npm run test:packaging
       - run: npm run typecheck
       - run: npm test
-      # A manual release run produces one tested archive for both registries.
-      - if: github.event_name == 'workflow_dispatch'
-        run: npm pack --pack-destination "$RUNNER_TEMP"
-      - if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+      # Always run prepack. Every clean host below gets these exact bytes.
+      - id: pack
+        run: |
+          mkdir "$RUNNER_TEMP/package"
+          npm pack --pack-destination "$RUNNER_TEMP/package"
+          cd "$RUNNER_TEMP/package"
+          echo "sha256=$(sha256sum *.tgz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
         with:
           name: plugin-package
-          path: ${{ runner.temp }}/aspalagin-openclaw-max-*.tgz
+          path: ${{ runner.temp }}/package/*.tgz
           if-no-files-found: error
           retention-days: 7
+      - run: node scripts/smoke-baselines.mjs "$RUNNER_TEMP/baselines"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-baselines
+          path: ${{ runner.temp }}/baselines
+          if-no-files-found: error
+          retention-days: 1
+
+  clean-host:
+    needs: verify
+    name: package / Node ${{ matrix.node }} / OpenClaw ${{ matrix.openclaw }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["24.16.0", "26.x"]
+        openclaw: [locked, "2026.12.3", "2026.12.9"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-package
+          path: ${{ runner.temp }}/package
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke-baselines
+          path: ${{ runner.temp }}/host/baselines
+      - name: Install only the host and the candidate; check upgrade and rollback
+        env:
+          SDK: ${{ matrix.openclaw }}
+          SHA256: ${{ needs.verify.outputs.sha256 }}
+        run: |
+          if [ "$SDK" = locked ]; then
+            SDK=$(node -p "require('./package-lock.json').packages['node_modules/openclaw'].version")
+          fi
+          set -- "$RUNNER_TEMP"/package/*.tgz
+          test "$#" = 1
+          tgz=$1
+          echo "$SHA256  $tgz" | sha256sum --check -
+          host="$RUNNER_TEMP/host"
+          echo '{"private":true}' > "$host/package.json"
+          npm install --prefix "$host" --ignore-scripts --no-audit --no-fund --save-exact "openclaw@$SDK" "$tgz"
+          node scripts/smoke-package.mjs "$host" "$tgz" "$SDK"
 
   # Same checks against the newest published OpenClaw, so SDK drift (removed
   # subpaths, changed helpers) shows up before a gateway upgrade does. The zod
@@ -58,6 +113,8 @@ jobs:
           - openclaw: 2026.11.3
             zod: locked
           - openclaw: 2026.12.3
+            zod: locked
+          - openclaw: 2026.12.9
             zod: locked
           - openclaw: beta
             zod: locked
