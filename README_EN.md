@@ -6,7 +6,7 @@ A channel plugin that connects an [OpenClaw](https://openclaw.ai) assistant to t
 
 It is for OpenClaw users who need their assistant reachable in MAX. You need a MAX bot token (bots are created by organisations on [business.max.ru](https://business.max.ru/self)) and an OpenClaw gateway you run yourself.
 
-Version 0.11.0. Changes: [CHANGELOG.md](https://github.com/aspalagin/openclaw-max/blob/main/CHANGELOG.md) (in Russian).
+Version 0.12.0. Changes: [CHANGELOG.md](https://github.com/aspalagin/openclaw-max/blob/main/CHANGELOG.md) (in Russian).
 
 ## Contents
 
@@ -169,6 +169,26 @@ The token can also come from `botToken` (a string or a [SecretRef](#secrets-and-
 ### Long polling
 
 The plugin polls `GET /updates` and stores the marker in the account state file after each batch, so a restart continues where it stopped. After an error it waits 2 s, doubling up to 60 s with jitter, honours `Retry-After`, and after `401` retries every 5 minutes.
+
+### Owner notifications
+
+Off by default. To receive private bot notices about selected groups or channels, add this to `channels.max` (or `channels.max.accounts.<id>` for a named bot; this option is not inherited):
+
+```json
+{
+  "eventNotifications": {
+    "ownerUserId": 777,
+    "chatIds": [-123456],
+    "types": ["user_added", "user_removed", "bot_admin_permissions_changed"]
+  }
+}
+```
+
+Use the MAX user ID of an admitted DM recipient and IDs of admitted groups or channels. Open a DM with the bot first. Omit `types` to include `message_removed`, `comment_edited` and `comment_removed` too. Bot permission changes are webhook-only. Notices contain event labels, IDs and changed permissions, not message bodies or names. They do not invoke the model. Mute and unmute events update active dialog state locally only.
+
+**Upgrading from 0.11.0:** existing 15-event webhooks keep working. To receive the four new events (join, leave, mute and unmute), the owner needs to recreate the subscription with the new filter. The plugin does not automatically delete the previous subscription. Polling picks up the new filter on the next start.
+
+`request_contact` numbers are marked as verified only after checking the MAX signature for this bot and the sender context. The signature covers the contact card, not the caller’s identity. Do not use it to grant access. Forwarded contacts are not marked as verified.
 
 ## Configuration reference
 
