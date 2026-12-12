@@ -211,6 +211,13 @@ export class MaxUpdateJournal {
         await this.removeHandledEntry(value);
         continue;
       }
+      // Continue after recovered rows even on a same-tick restart or a clock
+      // rollback. Otherwise the next admission can overwrite a pending file.
+      const [ms, counter] = seq.split('-').map(Number);
+      if (ms > this.lastSeqMs || (ms === this.lastSeqMs && counter > this.seqCounter)) {
+        this.lastSeqMs = ms;
+        this.seqCounter = counter;
+      }
       this.owned.add(seq);
       if (value.key) this.pendingKeys.add(value.key);
       entries.push(value);

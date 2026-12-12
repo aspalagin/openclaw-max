@@ -58,6 +58,19 @@ describe('MaxUpdateJournal', () => {
     expect(entries.map((e) => e.key)).toEqual(['m1', 'm2', 'm3']);
   });
 
+  it('never overwrites recovered rows when the clock has not advanced at restart', async () => {
+    const options = { accountId: 'clock', dir: freshDir(), now: () => 1_000 };
+    const first = await openMaxUpdateJournal(options);
+    await first.append(update('first'), 'k1');
+    restart();
+    const second = await openMaxUpdateJournal(options);
+    await second.readPending();
+    await second.append(update('second'), 'k2');
+    restart();
+    const third = await openMaxUpdateJournal(options);
+    expect((await third.readPending()).entries.map((entry) => entry.key)).toEqual(['k1', 'k2']);
+  });
+
   it('deletes a completed entry and rejects its key after a restart until the TTL ends', async () => {
     const dir = freshDir();
     let now = 1_000_000;
