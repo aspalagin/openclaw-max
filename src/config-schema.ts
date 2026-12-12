@@ -11,6 +11,8 @@ import {
 import { buildOptionalSecretInputSchema } from 'openclaw/plugin-sdk/secret-input';
 import { z } from 'zod';
 
+import type { MaxUpdateType } from './types.js';
+
 // Policy fields are built with this package's own zod: wrapping the SDK's enum
 // instances in `.optional().default()` broke as soon as the plugin and the
 // gateway resolved different zod copies (4.4 vs 4.6 → "expected nonoptional").
@@ -38,6 +40,26 @@ const DmConfigSchema = z
     historyLimit: z.number().int().min(0).optional(),
   })
   .strict();
+
+/** Only group/channel metadata can be sent to a configured owner, never DMs. */
+const MAX_NOTIFICATION_TYPES = [
+  'user_added',
+  'user_removed',
+  'message_removed',
+  'comment_edited',
+  'comment_removed',
+  'bot_admin_permissions_changed',
+] as const satisfies readonly MaxUpdateType[];
+
+const MaxEventNotificationsSchema = z
+  .object({
+    ownerUserId: z.number().int().positive(),
+    chatIds: z.array(z.number().int().negative()).min(1),
+    types: z.array(z.enum(MAX_NOTIFICATION_TYPES)).min(1).optional(),
+  })
+  .strict();
+
+export type MaxEventNotifications = z.infer<typeof MaxEventNotificationsSchema>;
 
 function requireOpenAllowFrom(params: {
   policy: string | undefined;
@@ -78,7 +100,7 @@ export const MaxGroupSchema = z
 /**
  * MAX account config (base schema for both top-level and accounts.*).
  * accounts.<id> inherits every channel-level value it does not set, except
- * the per-bot keys (token, name, webhook; MAX_ACCOUNT_OWN_KEYS in accounts.ts).
+ * the per-bot keys (token, name, webhook, notifications; MAX_ACCOUNT_OWN_KEYS in accounts.ts).
  */
 export const MaxAccountSchemaBase = z
   .object({
@@ -100,6 +122,8 @@ export const MaxAccountSchemaBase = z
     /** Default "allowlist" (applied where read); named accounts inherit the channel value. */
     groupPolicy: GroupPolicySchema.optional(),
     groups: z.record(z.string(), MaxGroupSchema.optional()).optional(),
+    /** Metadata-only notices to an admitted owner's DM. Omit to disable; never inherited. */
+    eventNotifications: MaxEventNotificationsSchema.optional(),
     /**
      * Where core mention patterns (messages.groupChat / agent groupChat
      * mentionPatterns) apply in MAX groups: mode allow|deny, allowIn, denyIn.

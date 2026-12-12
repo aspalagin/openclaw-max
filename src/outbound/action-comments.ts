@@ -12,6 +12,7 @@ import {
   commentText,
   sendTextComment,
 } from '../comments.js';
+import { readMaxFormat } from './action-options.js';
 
 const COMMENT_ROUTE_FIELDS = [
   'action',
@@ -42,13 +43,20 @@ export async function handleCommentAction(
     throw new Error(`MAX comments do not support action ${action}`);
   }
   const isMutation = action === 'edit' || action === 'delete';
+  if (
+    params.maxButtons != null ||
+    params.maxShareUrl != null ||
+    (action === 'edit' && params.attachments != null)
+  )
+    throw new Error('MAX comments support text only');
   assertCommentFields(params, [
     ...COMMENT_ROUTE_FIELDS,
     ...(action === 'read' || isMutation ? ['messageId'] : []),
     ...(action === 'read' && params.messageId == null ? ['limit'] : []),
-    ...(action === 'send' || action === 'edit' ? ['message'] : []),
+    ...(action === 'send' || action === 'edit' ? ['message', 'maxFormat'] : []),
     ...(action === 'send' ? ['replyTo'] : []),
   ]);
+  const format = readMaxFormat(params);
   const commentId =
     isMutation || params.messageId != null ? commentMid(params.messageId) : undefined;
   await assertMaxActionInScope(ctx, account, { to });
@@ -63,17 +71,20 @@ export async function handleCommentAction(
       throw new Error('MAX comment limit must be 1–100');
     return jsonResult(await api.getComments(postId, { count }));
   }
-  const text = action === 'delete' ? '' : readStringParam(params, 'message', { required: true });
+  const text =
+    action === 'delete'
+      ? ''
+      : readStringParam(params, 'message', { required: true, trim: format !== 'html' });
   if (action === 'send') {
     const replyTo = params.replyTo == null ? ctx.reply?.replyToId : commentMid(params.replyTo);
-    const messageId = await sendTextComment(api, account, postId, text, replyTo);
+    const messageId = await sendTextComment(api, account, postId, text, replyTo, format);
     return jsonResult({ ok: true, to, threadId: postId, messageId });
   }
   ctx.assertDirectAdapterHandoff?.();
   const result =
     action === 'delete'
       ? await api.deleteComment(postId, commentId!)
-      : await api.editComment(postId, commentId!, commentText(account, text));
+      : await api.editComment(postId, commentId!, commentText(account, text, format));
   if (!result.success) throw new Error(result.message || `MAX comment ${action} failed`);
   return jsonResult({ ok: true, to, threadId: postId, messageId: commentId });
 }

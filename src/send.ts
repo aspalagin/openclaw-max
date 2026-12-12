@@ -32,6 +32,7 @@ export {
   sendMaxContact,
   sendMaxLocation,
   sendMaxMessage,
+  sendMaxShare,
   sendMaxSticker,
   unpinMaxMessage,
 } from './outbound/messages.js';

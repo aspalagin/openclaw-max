@@ -96,6 +96,21 @@ describe('MAX post comments', () => {
       },
     ]);
   });
+  it('preserves explicit HTML on text comments and never applies a media edit to one', async () => {
+    const text = '<b>==Caption==</b>';
+    await action('send', { message: text, maxFormat: 'html' });
+    await action('edit', { messageId, message: text, maxFormat: 'html' });
+    await expect(action('edit', { messageId, message: 'no', attachments: [] })).rejects.toThrow(
+      'text only',
+    );
+    await expect(
+      action('send', { message: 'no', maxShareUrl: 'https://example.org' }),
+    ).rejects.toThrow('text only');
+    expect(calls.filter((c) => c.method !== 'GET').map((c) => c.body)).toEqual([
+      { text, format: 'html' },
+      { text, format: 'html' },
+    ]);
+  });
   it('inherits the SDK currentThreadTs only for the same MAX chat/account', async () => {
     const params = { threadId: undefined };
     await action('read', params, { toolContext: turn, requesterAccountId: 'default' });

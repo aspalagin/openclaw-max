@@ -204,7 +204,11 @@ describe('message actions read local media only under the allowed roots', () => 
   it('declares the media source params per action', () => {
     const described = actions.describeMessageTool({ cfg } as never);
     const expected = ['media', 'filePath', 'path', 'fileUrl', 'url', 'image'];
-    expect(described?.mediaSourceParams).toEqual({ send: expected, sendAttachment: expected });
+    expect(described?.mediaSourceParams).toEqual({
+      send: expected,
+      sendAttachment: expected,
+      edit: expected,
+    });
   });
 });
 

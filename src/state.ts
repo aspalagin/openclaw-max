@@ -27,6 +27,8 @@ export interface MaxChatRegistryEntry {
   removedAt?: number;
   /** bot_stopped in a dialog: user halted the bot */
   stopped?: boolean;
+  /** Last dialog_muted.muted_until reported by MAX; cleared by dialog_unmuted. */
+  mutedUntil?: number;
   /** Dialogs: last message of an admitted sender (to the minute) */
   lastInboundAt?: number;
 }

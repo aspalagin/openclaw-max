@@ -14,18 +14,23 @@ import {
 } from '../send.js';
 
 /** Measure the MAX dialect, not the original tables or presentation. */
-export function formatMaxText(text: string, account: ResolvedMaxAccount): string {
+export function formatMaxText(
+  text: string,
+  account: ResolvedMaxAccount,
+  format?: MaxSendOptions['format'],
+): string {
+  if (format === 'html') return text;
   return toMaxMarkdown(text, { tableMode: resolveMaxTableMode(account.config) });
 }
 
 /** Reply dispatch already materializes presentations before draft handling. */
 export function prepareMaxContent(
   account: ResolvedMaxAccount,
-  content: { text?: string; channelData?: unknown },
+  content: { text?: string; channelData?: unknown; format?: MaxSendOptions['format'] },
   silent?: boolean,
 ) {
   return {
-    text: formatMaxText(content.text ?? '', account),
+    text: formatMaxText(content.text ?? '', account, content.format),
     buttons: readMaxChannelButtons(content.channelData),
     flags: resolveMaxSendFlags(account.config, { silent, channelData: content.channelData }),
   };
@@ -96,7 +101,7 @@ export async function sendMaxTextParts(
     const sent = await sendMaxMessage(to, part.text, {
       ...opts,
       token: account.token,
-      format: 'markdown',
+      format: opts.format ?? 'markdown',
       replyToMessageId: part.first ? opts.replyToMessageId : undefined,
       buttons: part.buttons,
     });

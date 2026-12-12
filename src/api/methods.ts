@@ -3,7 +3,10 @@ import type {
   MaxBotCommandsInfo,
   MaxChat,
   MaxChatMember,
+  MaxChatPatch,
+  MaxMembersPage,
   MaxMessage,
+  MaxModifyMembersResult,
   MaxNewMessageBody,
   MaxSenderAction,
   MaxSendResult,
@@ -169,6 +172,49 @@ export class MaxApi {
   /** Bot's own membership in a chat — is_admin matters: long polling delivers group updates only to admin bots. */
   async getMembership(chatId: number): Promise<MaxChatMember> {
     return this.transport.request('GET', `/chats/${chatId}/members/me`);
+  }
+
+  async getMembers(
+    chatId: number,
+    params: { user_ids?: number[]; marker?: number; count?: number } = {},
+  ): Promise<MaxMembersPage> {
+    return this.transport.request('GET', `/chats/${chatId}/members`, {
+      ...params,
+      user_ids: params.user_ids?.join(','),
+    });
+  }
+
+  async getAdmins(chatId: number): Promise<MaxMembersPage> {
+    return this.transport.request('GET', `/chats/${chatId}/members/admins`);
+  }
+
+  async patchChat(chatId: number, patch: MaxChatPatch): Promise<MaxChat> {
+    return this.transport.request('PATCH', `/chats/${chatId}`, undefined, patch);
+  }
+
+  async addMembers(chatId: number, userIds: number[]): Promise<MaxModifyMembersResult> {
+    return this.transport.request('POST', `/chats/${chatId}/members`, undefined, {
+      user_ids: userIds,
+    });
+  }
+
+  async removeMember(chatId: number, userId: number, block: boolean): Promise<MaxSimpleResult> {
+    return this.transport.request('DELETE', `/chats/${chatId}/members`, { user_id: userId, block });
+  }
+
+  /** Replaces the complete permission set of this administrator. */
+  async setAdmin(chatId: number, userId: number, permissions: string[]): Promise<MaxSimpleResult> {
+    return this.transport.request('POST', `/chats/${chatId}/members/admins`, undefined, {
+      admins: [{ user_id: userId, permissions }],
+    });
+  }
+
+  async removeAdmin(chatId: number, userId: number): Promise<MaxSimpleResult> {
+    return this.transport.request('DELETE', `/chats/${chatId}/members/admins/${userId}`);
+  }
+
+  async leaveChat(chatId: number): Promise<MaxSimpleResult> {
+    return this.transport.request('DELETE', `/chats/${chatId}/members/me`);
   }
 
   // ── Pinned messages ──

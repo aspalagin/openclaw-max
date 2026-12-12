@@ -251,6 +251,7 @@ export async function deliverMaxReply(params: {
       replyToMessageId: params.replyToId,
       mediaMaxBytes: maxMediaBytes(account),
       localMedia: params.localMedia,
+      showUploadAction: firstChatType === 'dialog' || firstChatType === 'chat',
       asVoice,
       ...sendOptions,
       onError: (err, failed) => {

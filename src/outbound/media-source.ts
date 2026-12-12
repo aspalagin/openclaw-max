@@ -41,6 +41,8 @@ export interface MaxLocalMediaAccess {
 }
 
 export interface MaxMediaSendOptions extends MaxSendOptions {
+  /** Only a known active dialog/group, never inferred from a user id. */
+  showUploadAction?: boolean;
   /** Size cap for media that has to be uploaded (default 20 MB). */
   mediaMaxBytes?: number;
   /**
@@ -101,9 +103,20 @@ function isImageLink(source: string): boolean {
  */
 export async function isPublicImageLink(source: MaxMediaSource): Promise<boolean> {
   if (typeof source !== 'string' || !isImageLink(source)) return false;
+  return isPublicMaxUrl(source);
+}
+
+/** Never hand a private URL or embedded credentials to the preview service. */
+export async function isPublicMaxUrl(source: string): Promise<boolean> {
   try {
-    const { hostname } = new URL(source);
-    if (isBlockedHostnameOrIp(hostname)) return false;
+    const { protocol, hostname, username, password } = new URL(source);
+    if (
+      !['http:', 'https:'].includes(protocol) ||
+      username ||
+      password ||
+      isBlockedHostnameOrIp(hostname)
+    )
+      return false;
     await resolvePinnedHostnameWithPolicy(hostname);
     return true;
   } catch {

@@ -64,10 +64,9 @@ export async function sendWithBody(params: {
   try {
     result = await sendTo(target);
   } catch (err) {
-    // A bare positive number is ambiguous: agents often pass a user id where
-    // a chat id is expected (the directory hands out user ids of DM peers).
-    // MAX rejected the send outright, so nothing was delivered and one retry
-    // as user_id cannot duplicate.
+    // A scoped tool dispatch approved a chat, not a numerically identical user.
+    // Keep legacy address inference only for older unscoped helpers, never for cards.
+    if (opts.dispatch || body.attachments?.some((item) => item.type === 'share')) throw err;
     if (!('chat_id' in target) || target.chat_id <= 0 || !isChatNotFound(err)) throw err;
     result = await sendTo({ user_id: target.chat_id });
   }

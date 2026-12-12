@@ -22,7 +22,12 @@ export async function collectMaxInboundContent(
   const { messageId, chatId, chatIdStr, attachments, forward, rawText } = event;
   const common = { messageId, chatId, api, account, log };
   const own =
-    voiceMention?.attachments ?? (await collectInboundAttachments({ ...common, attachments }));
+    voiceMention?.attachments ??
+    (await collectInboundAttachments({
+      ...common,
+      attachments,
+      contactSenderId: event.contactSenderId,
+    }));
   if (voiceMention?.transcript) {
     // Core's transcript echo, deferred until the message passed the gate.
     echoMaxVoiceTranscript({

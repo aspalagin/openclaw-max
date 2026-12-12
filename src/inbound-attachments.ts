@@ -3,6 +3,8 @@
  * into the gateway media store and describes the rest as text for the agent.
  */
 
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
 import type { ChannelLogSink } from 'openclaw/plugin-sdk/channel-contract';
 import type { ChannelInboundMediaInput } from 'openclaw/plugin-sdk/channel-inbound';
 
@@ -43,6 +45,8 @@ export async function collectInboundAttachments(params: {
   api: MaxApi;
   account: ResolvedMaxAccount;
   log?: ChannelLogSink;
+  /** Only the sender's own attachments can attest to the sender's phone. */
+  contactSenderId?: number;
   /** Media downloads left for this message; default: the account's mediaMaxCount. */
   mediaBudget?: number;
 }): Promise<MaxInboundAttachments> {
@@ -188,7 +192,7 @@ export async function collectInboundAttachments(params: {
     } else if (attType === 'location') {
       attachmentDescriptions.push(describeLocation(att));
     } else if (attType === 'contact') {
-      attachmentDescriptions.push(describeContact(payload));
+      attachmentDescriptions.push(describeContact(payload, account.token, params.contactSenderId));
     } else if (attType !== 'inline_keyboard') {
       attachmentDescriptions.push(`[${attType}]`);
     }
@@ -265,17 +269,45 @@ function describeLocation(att: MaxAttachment): string {
   return `[Location: ${lat}, ${lon} — https://yandex.ru/maps/?pt=${lon},${lat}&z=16&l=map]`;
 }
 
-/** Contact card: name and phones from the VCard, the MAX profile if linked; never the raw VCard. */
-function describeContact(payload: Record<string, unknown> | undefined): string {
-  const vcard = typeof payload?.vcf_info === 'string' ? parseMaxVcard(payload.vcf_info) : undefined;
+/** dev.max.ru/docs-api/use-cases/sending-messages/keyboard: HMAC-SHA256(access_token, vcf_info).
+ * Compare the full MAC, never infer authenticity from the presence of a hash. */
+function validContactHash(vcf: string, hash: unknown, token: string): boolean {
+  if (!token || typeof hash !== 'string') return false;
+  const hex = /^[0-9a-f]{64}$/i.test(hash);
+  if (!hex && !/^[A-Za-z0-9+/]{43}=$/.test(hash)) return false;
+  const expected = createHmac('sha256', token)
+    .update(vcf, 'utf8')
+    .digest(hex ? 'hex' : 'base64');
+  return timingSafeEqual(Buffer.from(expected), Buffer.from(hex ? hash.toLowerCase() : hash));
+}
+
+/** Only the VCF is signed, not the separate MAX profile. Never expose the hash or raw VCard. */
+function describeContact(
+  payload: Record<string, unknown> | undefined,
+  token: string,
+  senderId?: number,
+): string {
+  const raw = typeof payload?.vcf_info === 'string' ? payload.vcf_info : '';
+  // JSON usually decoded CRLF already. MAX also documents literal escaped CRLF.
+  const vcf = raw.includes('\n') ? raw : raw.replaceAll('\\r\\n', '\r\n');
+  const vcard = parseMaxVcard(vcf);
   const user = payload?.max_info as Record<string, unknown> | null | undefined;
   const profileName = [user?.first_name, user?.last_name]
     .map((part) => toInlineText(part))
     .filter(Boolean)
     .join(' ');
-  const name = vcard?.name || profileName || toInlineText(payload?.name);
+  const name = vcard.name || profileName || toInlineText(payload?.name);
   const parts = name ? [name] : [];
-  if (vcard?.phones.length) parts.push(`phone: ${vcard.phones.join(', ')}`);
+  if (vcard.phones.length) {
+    const verified =
+      senderId != null &&
+      Number.isSafeInteger(senderId) &&
+      senderId > 0 &&
+      (user?.user_id == null || user.user_id === senderId) &&
+      vcard.phones.length === 1 &&
+      validContactHash(vcf, payload?.hash, token);
+    parts.push(`${verified ? 'MAX-verified' : 'unverified'} phone: ${vcard.phones.join(', ')}`);
+  }
   if (user && typeof user.user_id === 'number') {
     const username = toInlineText(user.username);
     parts.push(`MAX user: ${user.user_id}${username ? ` (@${username.replace(/^@/, '')})` : ''}`);

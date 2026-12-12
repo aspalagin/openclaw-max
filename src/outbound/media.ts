@@ -1,18 +1,13 @@
 import { retryAsync } from 'openclaw/plugin-sdk/runtime-env';
 
-import {
-  MaxApi,
-  MaxApiError,
-  type MaxAttachment,
-  type MaxNewMessageBody,
-  type MaxSendResult,
-} from '../api.js';
+import { MaxApi, MaxApiError, type MaxAttachment, type MaxNewMessageBody } from '../api.js';
 import { isMaxDeliveryRefusal, toMaxDeliveryError } from '../delivery-outcome.js';
 import type { MaxLoadedMedia } from '../media-temp.js';
 import { getMaxLogger } from '../runtime.js';
 import { buildMaxBody } from './body.js';
 import { buildInlineKeyboard } from './buttons.js';
 import {
+  MAX_VISUAL_MEDIA_PER_MESSAGE,
   groupMaxMedia,
   isPublicImageLink,
   loadMaxMediaSource,
@@ -22,9 +17,10 @@ import {
 } from './media-source.js';
 import { isAttachmentNotReady, isMaxAttachmentRefusal } from './refusals.js';
 import { type MaxSendOutcome, resolveToken, sendWithBody } from './request.js';
+import { parseMaxTarget } from './target.js';
 
 /** MAX processes video/file uploads asynchronously: retry the send (not the upload) while attachment.not.ready. */
-function retryWhileAttachmentNotReady(send: () => Promise<MaxSendResult>): Promise<MaxSendResult> {
+export function retryWhileAttachmentNotReady<T>(send: () => Promise<T>): Promise<T> {
   return retryAsync(send, {
     attempts: 6,
     minDelayMs: 1_500,
@@ -78,6 +74,7 @@ async function sendMaxAttachmentsMessage(
   const asVoice = opts.asVoice === true && sources.length === 1;
   let audioAsFile = false;
   let hasAudio = false;
+  let announced = false;
   const build = async (allowLinks: boolean): Promise<MaxNewMessageBody> => {
     const attachments: MaxAttachment[] = [];
     hasAudio = false;
@@ -94,6 +91,19 @@ async function sendMaxAttachmentsMessage(
       }
       const loadedMedia = await media;
       const type = maxUploadType(loadedMedia, asVoice);
+      // Once per message, after the source passes the host's read policy.
+      // No refresh loop or retry: a stale indicator must not follow the file.
+      if (opts.showUploadAction && !announced) {
+        announced = true;
+        const target = parseMaxTarget(to);
+        if ('chat_id' in target) {
+          const action = type === 'image' ? 'sending_photo' : (`sending_${type}` as const);
+          await api
+            .sendAction(target.chat_id, action, { retryAttempts: 0, timeoutMs: 1500 })
+            .catch(() => {});
+          opts.dispatch?.signal?.throwIfAborted();
+        }
+      }
       const attachment = await uploadMaxAttachment(
         api,
         loadedMedia,
@@ -120,7 +130,7 @@ async function sendMaxAttachmentsMessage(
     try {
       return await send(false);
     } catch (err) {
-      if (!hasAudio || !isMaxAttachmentRefusal(err)) throw err;
+      if (opts.format === 'html' || !hasAudio || !isMaxAttachmentRefusal(err)) throw err;
       getMaxLogger().warn(
         `[MAX] message with audio refused (${err.code ?? 400}); sending the audio as a file`,
       );
@@ -131,7 +141,7 @@ async function sendMaxAttachmentsMessage(
   try {
     return await send(true);
   } catch (err) {
-    if (!isMaxAttachmentRefusal(err)) throw err;
+    if (opts.format === 'html' || !isMaxAttachmentRefusal(err)) throw err;
     getMaxLogger().warn(
       `[MAX] image by URL refused (${err.code ?? err.status}); uploading instead`,
     );
@@ -177,6 +187,10 @@ export async function sendMaxMediaGroup(
   const api = new MaxApi({ token, dispatch: opts.dispatch });
   const { onError, onConfirmed, ...sendOpts } = opts;
   const groups = groupMaxMedia(sources);
+  // MAX counts the keyboard as one of the last album's 12 attachments.
+  const tail = groups.at(-1);
+  if (sendOpts.buttons?.length && tail?.length === MAX_VISUAL_MEDIA_PER_MESSAGE)
+    groups.push(tail.splice(-1));
   const messageIds: string[] = [];
   for (let index = 0; index < groups.length; index += 1) {
     const first = index === 0;

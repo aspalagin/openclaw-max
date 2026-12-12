@@ -10,6 +10,7 @@ import { modules } from './package-files.mjs';
 const revisions = {
   '0.9.6': 'f1c4bfa7ecd67de744f1e3f51f9fe6be44df194e',
   '0.10.1': '584e43ab4e14a656fba9cc858182f97a6c8ae487',
+  '0.11.0': '66d21aa9ee835a91f46858fefc3b691caafeada4',
 };
 // For fixtures and offline preflight only. Never used by prepack.
 export function transpile(sourceDir, dir) {

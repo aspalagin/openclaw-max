@@ -126,8 +126,12 @@ export interface MaxUpdate {
   chat_id?: number;
   user?: MaxUser;
   user_id?: number;
-  inviter_id?: number;
-  /** bot_started deeplink payload / message_removed message_id etc. */
+  inviter_id?: number | null;
+  admin_id?: number | null;
+  muted_until?: number;
+  message_id?: string;
+  post_id?: string;
+  /** bot_started deeplink payload */
   payload?: string | null;
   title?: string;
   is_channel?: boolean;
@@ -151,6 +155,8 @@ export interface MaxInlineKeyboardButton {
   text: string;
   payload?: string;
   url?: string;
+  /** request_geo_location: send without the usual confirmation (default false). */
+  quick?: boolean;
   /** open_app: public name of the bot wired to the mini app (required for open_app) */
   web_app?: string;
   /** open_app: id of the bot wired to the mini app */
@@ -207,6 +213,23 @@ export interface MaxChatMember {
   is_admin?: boolean;
   join_time?: number;
   permissions?: string[] | null;
+}
+
+export interface MaxMembersPage {
+  members: MaxChatMember[];
+  marker?: number | null;
+}
+
+export interface MaxModifyMembersResult extends MaxSimpleResult {
+  failed_user_ids?: number[] | null;
+  failed_user_details?: { error_code: string; user_ids: number[] }[] | null;
+}
+
+export interface MaxChatPatch {
+  title?: string;
+  description?: string;
+  icon?: { token: string };
+  notify?: boolean;
 }
 
 /** GET /videos/{videoToken} — playback info; urls may be null while processing. */
