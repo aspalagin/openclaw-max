@@ -43,12 +43,16 @@ describe('resolvePollRetryDelayMs', () => {
     vi.restoreAllMocks();
   });
 
+  // The SDK's computeBackoff changed in OpenClaw 2026.12.15: the 60 s ceiling now
+  // includes the jitter (50 s base + up to 20%), where older hosts capped the
+  // base at 60 s. Both are within the plugin's contract: never wait longer than 60 s.
   it('doubles from 2 s up to the 60 s ceiling', () => {
     vi.spyOn(Math, 'random').mockReturnValue(0);
     const err = new Error('fetch failed');
-    expect([1, 2, 3, 4, 5, 6, 12].map((n) => resolvePollRetryDelayMs(err, n))).toEqual([
-      2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000,
-    ]);
+    const delays = [1, 2, 3, 4, 5, 6, 12].map((n) => resolvePollRetryDelayMs(err, n));
+    expect(delays.slice(0, 5)).toEqual([2_000, 4_000, 8_000, 16_000, 32_000]);
+    expect([50_000, 60_000]).toContain(delays[5]);
+    expect(delays[6]).toBe(delays[5]);
   });
 
   it('adds up to 20% jitter below the ceiling', () => {
@@ -56,7 +60,8 @@ describe('resolvePollRetryDelayMs', () => {
     const err = new Error('fetch failed');
     expect(resolvePollRetryDelayMs(err, 1)).toBeGreaterThan(2_000);
     expect(resolvePollRetryDelayMs(err, 1)).toBeLessThanOrEqual(2_400);
-    expect(resolvePollRetryDelayMs(err, 20)).toBe(60_000);
+    expect(resolvePollRetryDelayMs(err, 20)).toBeGreaterThan(59_000);
+    expect(resolvePollRetryDelayMs(err, 20)).toBeLessThanOrEqual(60_000);
   });
 
   it('waits at least the server Retry-After, bounded by 10 minutes', () => {
